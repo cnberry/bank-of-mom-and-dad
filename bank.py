@@ -18,8 +18,8 @@ MAX = 10_000_000
 SCHEMA = """
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, alias TEXT UNIQUE NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN('ADMIN','CHILD')), hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, transfer_enabled INTEGER NOT NULL DEFAULT 1, must_reset INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 1 CHECK(claimed IN(0,1)));
-CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, user_id INTEGER UNIQUE REFERENCES users(id), opened TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, alias TEXT UNIQUE NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN('ADMIN','CHILD')), hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, transfer_enabled INTEGER NOT NULL DEFAULT 1, must_reset INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 1 CHECK(claimed IN(0,1)), demo INTEGER NOT NULL DEFAULT 0 CHECK(demo IN(0,1)));
+CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, user_id INTEGER UNIQUE REFERENCES users(id), opened TEXT NOT NULL,demo INTEGER NOT NULL DEFAULT 0 CHECK(demo IN(0,1)));
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, actor INTEGER REFERENCES users(id), effective TEXT NOT NULL, processed TEXT NOT NULL, memo TEXT NOT NULL, rate INTEGER, idem TEXT NOT NULL UNIQUE, request_hash TEXT NOT NULL, reversal_of INTEGER UNIQUE REFERENCES events(id));
 CREATE TABLE IF NOT EXISTS legs(event INTEGER NOT NULL REFERENCES events(id), account INTEGER NOT NULL REFERENCES accounts(id), bucket TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents != 0));
 CREATE INDEX IF NOT EXISTS legs_account ON legs(account,event);
@@ -86,6 +86,9 @@ def init(path):
     with tx(path) as db:
         if not any(col["name"]=="claimed" for col in db.execute("PRAGMA table_info(users)")):
             db.execute("ALTER TABLE users ADD COLUMN claimed INTEGER NOT NULL DEFAULT 1 CHECK(claimed IN(0,1))")
+        for table in ("users","accounts"):
+            if not any(col["name"]=="demo" for col in db.execute(f"PRAGMA table_info({table})")):
+                db.execute(f"ALTER TABLE {table} ADD COLUMN demo INTEGER NOT NULL DEFAULT 0 CHECK(demo IN(0,1))")
         for kind in ("HOUSE","EXTERNAL","FUNDING"):
             if not db.execute("SELECT 1 FROM accounts WHERE kind=?",(kind,)).fetchone(): db.execute("INSERT INTO accounts(name,kind,opened) VALUES(?,?,?)",(kind.title(),kind,day()))
         db.execute("INSERT OR IGNORE INTO policies VALUES('APY','0000-01-01',500,NULL)")
@@ -96,7 +99,11 @@ def acct(db,uid):
     row=db.execute("SELECT a.*,u.active,u.transfer_enabled FROM accounts a JOIN users u ON a.user_id=u.id WHERE u.id=?",(uid,)).fetchone()
     if not row: raise BankError("Account not available.")
     return row
-def counterpart(db,kind): return db.execute("SELECT id FROM accounts WHERE kind=?",(kind,)).fetchone()[0]
+def counterpart(db,kind,demo=False): return db.execute("SELECT id FROM accounts WHERE kind=? AND demo=?",(kind,int(demo))).fetchone()[0]
+def is_demo(db,aid):
+    r=db.execute("SELECT demo FROM accounts WHERE id=?",(aid,)).fetchone()
+    if not r:raise BankError("Account not available.")
+    return bool(r[0])
 def balances(db,aid,through=None):
     args=[aid]; q="SELECT bucket, SUM(cents) n FROM legs l JOIN events e ON e.id=l.event WHERE account=?"
     if through: q+=" AND e.effective<=?";args.append(through)
@@ -118,6 +125,7 @@ def post(db,kind,actor,legs,idem,req,memo="",rate=None,effective=None,reversal=N
     for a,b,n in legs: combined[a,b]=combined.get((a,b),0)+n
     combined={k:n for k,n in combined.items() if n}
     if len(combined)<2 or sum(combined.values())!=0: raise BankError("Unbalanced entry.")
+    if len({is_demo(db,a) for a,b in combined})!=1:raise BankError("Demo money cannot enter or leave the family ledger.")
     for (a,b),n in combined.items():
         k=db.execute("SELECT kind FROM accounts WHERE id=?",(a,)).fetchone()
         if not k: raise BankError("Missing account.")
@@ -151,7 +159,7 @@ def accrue(db,aid,today=None):
                 n=int(pending.to_integral_value(rounding=ROUND_FLOOR))
                 if n:
                     key=f"interest:{aid}:{ds[:7]}"
-                    eid=post(db,"INTEREST",None,[(aid,"INTEREST",n),(counterpart(db,"FUNDING"),"CASH",-n)],key,sha(key),effective=ds)
+                    eid=post(db,"INTEREST",None,[(aid,"INTEREST",n),(counterpart(db,"FUNDING",is_demo(db,aid)),"CASH",-n)],key,sha(key),effective=ds)
                     db.execute("INSERT INTO monthly VALUES(?,?,?)",(aid,ds[:7],eid)); pending-=n
                 else: db.execute("INSERT INTO monthly VALUES(?,?,NULL)",(aid,ds[:7]))
             db.execute("INSERT INTO accrual VALUES(?,?,?,?,?,?)",(aid,ds,bal,r,str(delta),str(pending)))
@@ -166,11 +174,12 @@ def deposit(db,actor,aid,n,eligible,idem,match_expected=None,memo=""):
     r=policy(db,"MATCH") if eligible else 0
     m=int((Decimal(n)*r/10000).quantize(Decimal(1),rounding=ROUND_HALF_UP))
     if match_expected is not None and m!=match_expected: raise BankError("Match changed. Preview the deposit again.")
-    return post(db,"DEPOSIT" if eligible else "OPENING",actor,[(aid,"DEPOSIT",n),(counterpart(db,"EXTERNAL"),"CASH",-n),(aid,"MATCH",m),(counterpart(db,"FUNDING"),"CASH",-m)],idem,req,memo,r)
+    return post(db,"DEPOSIT" if eligible else "OPENING",actor,[(aid,"DEPOSIT",n),(counterpart(db,"EXTERNAL",is_demo(db,aid)),"CASH",-n),(aid,"MATCH",m),(counterpart(db,"FUNDING",is_demo(db,aid)),"CASH",-m)],idem,req,memo,r)
 def transfer(db,actor,aid,dest,n,idem,memo="",kind="TRANSFER"):
     req=digest([kind,aid,dest,n,memo]); old=existing(db,idem,req)
     if old:return old
     if dest==aid: raise BankError("Choose another recipient.")
+    if is_demo(db,aid)!=is_demo(db,dest):raise BankError("Recipient unavailable.")
     source=db.execute("SELECT u.active,u.transfer_enabled FROM accounts a JOIN users u ON a.user_id=u.id WHERE a.id=?",(aid,)).fetchone()
     r=db.execute("SELECT a.kind,u.active FROM accounts a LEFT JOIN users u ON a.user_id=u.id WHERE a.id=?",(dest,)).fetchone()
     if not source or not source["active"] or (kind!="WITHDRAWAL" and not source["transfer_enabled"]): raise BankError("Transfers are disabled.")
@@ -187,14 +196,15 @@ def reverse(db,actor,eid,idem,memo):
     accrue_all(db)
     legs=[(r["account"],r["bucket"],-r["cents"]) for r in db.execute("SELECT * FROM legs WHERE event=?",(eid,))]
     return post(db,"REVERSAL",actor,legs,idem,req,memo,reversal=eid)
-def add_user(db,actor,alias,name,pw,role="CHILD",reset=True,dev=False,claimed=True):
+def add_user(db,actor,alias,name,pw,role="CHILD",reset=True,dev=False,claimed=True,demo=False):
     alias=alias_norm(alias); name=name.strip()
     if not name or len(name)>40: raise BankError("Enter a display name.")
+    if demo and (not dev or role!="CHILD"):raise BankError("Demo accounts are development-only.")
     if not claimed and (not dev or role!="CHILD"): raise BankError("Unclaimed accounts are development-only.")
     valid_pw(pw,role,dev)
     if db.execute("SELECT 1 FROM users WHERE alias=?",(alias,)).fetchone(): raise BankError("Alias is already taken.")
-    uid=db.execute("INSERT INTO users(alias,name,role,hash,must_reset,claimed) VALUES(?,?,?,?,?,?)",(alias,name,role,PH.hash(pw),int(reset),int(claimed))).lastrowid
-    if role=="CHILD": db.execute("INSERT INTO accounts(name,kind,user_id,opened) VALUES(?,'CHILD',?,?)",(name,uid,day()))
+    uid=db.execute("INSERT INTO users(alias,name,role,hash,must_reset,claimed,demo) VALUES(?,?,?,?,?,?,?)",(alias,name,role,PH.hash(pw),int(reset),int(claimed),int(demo))).lastrowid
+    if role=="CHILD": db.execute("INSERT INTO accounts(name,kind,user_id,opened,demo) VALUES(?,'CHILD',?,?,?)",(name,uid,day(),int(demo)))
     audit(db,actor,"CREATE_USER",uid)
     return uid
 def summary(db,aid):
@@ -205,8 +215,22 @@ def summary(db,aid):
     return dict(b=b,available=sum(b.values()),pending=int(pending),totals=totals)
 def history(db,aid=None):
     q="""SELECT e.id,e.kind,e.effective,e.processed,e.memo,e.rate,e.reversal_of,a.name, l.bucket,l.cents FROM events e JOIN legs l ON e.id=l.event JOIN accounts a ON a.id=l.account"""
-    where=" WHERE l.account=?" if aid is not None else ""
+    where=" WHERE l.account=?" if aid is not None else " WHERE a.demo=0"
     return db.execute(q+where+" ORDER BY e.id DESC,l.rowid",(aid,) if aid is not None else ()).fetchall()
+
+def seed_demo(db):
+    """Create separate fictional accounts and history once; never alter family balances."""
+    if db.execute("SELECT 1 FROM users WHERE alias='demo'").fetchone():
+        if not db.execute("SELECT 1 FROM users WHERE alias='demo' AND demo=1").fetchone():raise BankError("Demo alias conflicts with an existing account.")
+        return
+    for kind,label in (("HOUSE","Demo House"),("EXTERNAL","Demo Cash"),("FUNDING","Demo Parent Funding")):
+        if not db.execute("SELECT 1 FROM accounts WHERE kind=? AND demo=1",(kind,)).fetchone():db.execute("INSERT INTO accounts(name,kind,opened,demo) VALUES(?,?,?,1)",(label,kind,day()))
+    uid=add_user(db,None,"demo","Demo account","demo",reset=False,dev=True,demo=True)
+    peer=add_user(db,None,"demo-friend","Demo friend",token(),reset=False,dev=True,demo=True)
+    a=acct(db,uid)["id"]; b=acct(db,peer)["id"]
+    post(db,"DEPOSIT",uid,[(a,"DEPOSIT",2000),(a,"MATCH",2000),(counterpart(db,"EXTERNAL",True),"CASH",-2000),(counterpart(db,"FUNDING",True),"CASH",-2000)],"demo-seed-deposit",sha("demo-seed-deposit"),"Example deposit and 100% match",10000)
+    post(db,"INTEREST",uid,[(a,"INTEREST",5),(counterpart(db,"FUNDING",True),"CASH",-5)],"demo-seed-interest",sha("demo-seed-interest"),"Example interest credit")
+    transfer(db,uid,a,b,300,"demo-seed-transfer","Example sibling payment")
 
 def create_app(data=None,network=None,testing=False,dev=False):
     app=Flask(__name__)
@@ -237,6 +261,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
         if sid:
             with tx(dbpath) as db:
                 g.user=db.execute("SELECT u.* FROM auth_sessions s JOIN users u ON u.id=s.uid WHERE s.token_hash=? AND s.expires>? AND u.active=1",(sha(sid),stamp())).fetchone()
+        if g.user and g.user["demo"] and not dev: g.user=None
         if g.user and g.user["must_reset"] and request.endpoint not in ("password","logout","static","health"):return redirect(url_for("password"))
     @app.after_request
     def headers(resp):
@@ -281,7 +306,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
                 u=db.execute("SELECT * FROM users WHERE alias=? AND active=1 AND claimed=1",(alias,)).fetchone()
                 ok=False
                 try:
-                    if u and (dev or len(pw)<=256):ok=PH.verify(u["hash"],pw)
+                    if u and (dev or not u["demo"]) and (dev or len(pw)<=256):ok=PH.verify(u["hash"],pw)
                 except VerificationError:pass
                 if not ok:
                     db.executemany("INSERT INTO attempts VALUES(?,?)",[(k,stamp()) for k in keys])
@@ -292,6 +317,16 @@ def create_app(data=None,network=None,testing=False,dev=False):
             return redirect(url_for("home"))
         with tx(dbpath) as db: unconfigured=not db.execute("SELECT 1 FROM users WHERE role='ADMIN'").fetchone()
         return page("login",unconfigured=unconfigured)
+    @app.post("/demo")
+    def demo_login():
+        if not dev:abort(404)
+        if g.user:return redirect(url_for("home"))
+        with tx(dbpath) as db:
+            u=db.execute("SELECT id FROM users WHERE alias='demo' AND demo=1 AND role='CHILD' AND active=1").fetchone()
+            if not u:raise BankError("Demo account not available.")
+            sid=token();db.execute("INSERT INTO auth_sessions VALUES(?,?,?)",(sha(sid),u["id"],(now()+timedelta(hours=12)).isoformat()))
+        session.clear();session.update(sid=sid,csrf=token())
+        return redirect(url_for("child"))
     @app.route("/claim",methods=["GET","POST"])
     def claim():
         if not dev: abort(404)
@@ -303,14 +338,14 @@ def create_app(data=None,network=None,testing=False,dev=False):
                 password=request.form.get("password","")
                 valid_pw(password,"CHILD",True)
                 if password!=request.form.get("confirm_password",""):raise BankError("Passwords must match.")
-                u=db.execute("SELECT id FROM users WHERE alias=? AND role='CHILD' AND active=1 AND claimed=0",(alias,)).fetchone()
+                u=db.execute("SELECT id FROM users WHERE alias=? AND role='CHILD' AND active=1 AND claimed=0 AND demo=0",(alias,)).fetchone()
                 if not u:raise BankError("That account is unavailable or already has a password. Sign in or ask a parent.")
                 updated=db.execute("UPDATE users SET hash=?,claimed=1,must_reset=0 WHERE id=? AND claimed=0 AND active=1",(PH.hash(password),u["id"]))
                 if updated.rowcount!=1:raise BankError("That account has already been claimed.")
                 audit(db,u["id"],"CLAIM_ACCOUNT",u["id"])
                 flash("Password saved. Sign in with your new password.")
                 return redirect(url_for("login"))
-            names=db.execute("SELECT alias,name FROM users WHERE role='CHILD' AND active=1 AND claimed=0 ORDER BY name").fetchall()
+            names=db.execute("SELECT alias,name FROM users WHERE role='CHILD' AND active=1 AND claimed=0 AND demo=0 ORDER BY name").fetchall()
         return page("claim",names=names)
     @app.post("/logout")
     def logout():
@@ -334,8 +369,10 @@ def create_app(data=None,network=None,testing=False,dev=False):
     @app.get("/")
     @require()
     def home():return redirect(url_for("admin" if g.user["role"]=="ADMIN" else "child"))
-    def people(db):return db.execute("SELECT a.id,a.name,u.id uid,u.alias,u.active,u.transfer_enabled,u.claimed FROM accounts a JOIN users u ON a.user_id=u.id ORDER BY a.id").fetchall()
-    def recipients(db,aid=None): return [(a["id"],a["name"]) for a in people(db) if a["active"] and a["id"]!=aid]+[(counterpart(db,"HOUSE"),"The House")]
+    def people(db,demo=False):return db.execute("SELECT a.id,a.name,u.id uid,u.alias,u.active,u.transfer_enabled,u.claimed FROM accounts a JOIN users u ON a.user_id=u.id WHERE a.demo=? ORDER BY a.id",(int(demo),)).fetchall()
+    def recipients(db,aid=None):
+        demo=is_demo(db,aid) if aid is not None else False
+        return [(a["id"],a["name"]) for a in people(db,demo) if a["active"] and a["id"]!=aid]+[(counterpart(db,"HOUSE",demo),"Demo House" if demo else "The House")]
     @app.get("/app")
     @require("CHILD")
     def child():
@@ -352,7 +389,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
         try:return int(request.form[key])
         except (KeyError,ValueError):raise BankError("Invalid account or operation.")
     def child_id(db,aid):
-        if not db.execute("SELECT 1 FROM accounts WHERE id=? AND kind='CHILD'",(aid,)).fetchone():raise BankError("Invalid child account.")
+        if not db.execute("SELECT 1 FROM accounts WHERE id=? AND kind='CHILD' AND demo=0",(aid,)).fetchone():raise BankError("Invalid child account.")
         return aid
     @app.post("/preview")
     @require()
@@ -414,7 +451,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
     def user_update():
         uid=number("uid"); action=request.form["action"]
         with tx(dbpath) as db:
-            u=db.execute("SELECT * FROM users WHERE id=? AND role='CHILD'",(uid,)).fetchone()
+            u=db.execute("SELECT * FROM users WHERE id=? AND role='CHILD' AND demo=0",(uid,)).fetchone()
             if not u:raise BankError("Invalid child.")
             if action=="reset":
                 p=request.form["password"];valid_pw(p,"CHILD",dev);db.execute("UPDATE users SET hash=?,must_reset=1,claimed=1 WHERE id=?",(PH.hash(p),uid))
@@ -440,6 +477,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
         with tx(dbpath) as db:
             e=number("event");memo=request.form["memo"][:120]
             if request.form.get("confirm")!="yes":raise BankError("Confirm the reversal.")
+            if db.execute("SELECT 1 FROM legs l JOIN accounts a ON l.account=a.id WHERE l.event=? AND a.demo=1",(e,)).fetchone():raise BankError("Demo entries are separate from the family ledger.")
             eid=reverse(db,g.user["id"],e,f"{g.user['id']}:{request.form['idem']}",memo)
         flash(f"Reversal recorded. Receipt #{eid}.");return redirect(url_for("admin"))
     @app.get("/admin/export")

@@ -79,3 +79,43 @@ class ClaimTest(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0],0)
             secure=create_app(path,testing=True,dev=False)
             with secure.test_client() as c:self.assertEqual(c.get("/claim").status_code,404)
+
+class DemoTest(unittest.TestCase):
+    def test_demo_isolated(self):
+        from bank import add_user,seed_demo,acct,balance,transfer,BankError
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d);app=create_app(path,testing=True,dev=True);dbpath=path/"bank.sqlite3"
+            with tx(dbpath) as db:
+                admin=add_user(db,None,"parent","Parent","p",role="ADMIN",reset=False,dev=True)
+                kid=add_user(db,admin,"kid","Kid","k",reset=False,dev=True)
+                k=acct(db,kid)["id"]
+                seed_demo(db);seed_demo(db)
+                demo=db.execute("SELECT id FROM users WHERE alias='demo' AND demo=1").fetchone()[0]
+                a=acct(db,demo)["id"]
+                self.assertEqual(balance(db,a),3705);self.assertEqual(balance(db,k),0)
+                with self.assertRaises(BankError):transfer(db,demo,a,k,100,"forbidden")
+                with self.assertRaises(BankError):transfer(db,kid,k,a,100,"forbidden2")
+            def login(c,alias,password):
+                c.get("/login")
+                with c.session_transaction() as s:csrf=s["csrf"]
+                self.assertEqual(c.post("/login",data=dict(csrf=csrf,alias=alias,password=password)).status_code,302)
+            with app.test_client() as c:
+                login(c,"parent","p")
+                self.assertNotIn(b"Demo account",c.get("/admin").data)
+                self.assertNotIn(b"Example deposit",c.get("/admin/export").data)
+            with app.test_client() as c:
+                login(c,"kid","k")
+                page=c.get("/app").data
+                self.assertNotIn(b"Demo friend",page);self.assertNotIn(b"Demo House",page)
+            with app.test_client() as c:
+                c.get("/login")
+                with c.session_transaction() as s:csrf=s["csrf"]
+                self.assertEqual(c.post("/demo",data=dict(csrf=csrf)).status_code,302)
+                page=c.get("/app").data
+                self.assertIn(b"$37.05",page);self.assertIn(b"Demo friend",page);self.assertNotIn(b'>Kid</option>',page)
+            secure=create_app(path,testing=True,dev=False)
+            with secure.test_client() as c:
+                c.get("/login")
+                with c.session_transaction() as s:csrf=s["csrf"]
+                self.assertEqual(c.post("/demo",data=dict(csrf=csrf)).status_code,404)
+                self.assertEqual(c.post("/login",data=dict(csrf=csrf,alias="demo",password="demo")).status_code,401)

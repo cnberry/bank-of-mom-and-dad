@@ -1,1 +1,1 @@
-{% extends "base.html" %}{% block content %}<section class="card narrow"><h1>Couldn't complete that</h1><p role="alert" class="error">{{message}}</p><a class="button" href="/">Go back</a></section>{% endblock %}
+{% extends "base.html" %}{% block content %}<section class="card narrow"><img class="screen-art " src="{{url_for('static', filename='art/password.webp')}}" alt="An engraved key and lock" width="512" height="512"><h1>Couldn't complete that</h1><p role="alert" class="error">{{message}}</p><a class="button" href="/">Go back</a></section>{% endblock %}
