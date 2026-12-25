@@ -37,16 +37,15 @@ Bank of Mom & Dad turns an allowance, a birthday gift, or money earned doing cho
 
 Suppose a parent sets a **100% deposit match** and **5% annual percentage yield (APY)**.
 
-| Action | Child's spendable balance |
-| --- | ---: |
-| Starting balance | $0.00 |
-| Parent records $20.00 in new savings | $20.00 |
-| The bank matches the deposit with $20.00 | $40.00 |
-| Child sends $3.00 to a sibling | $37.00 |
+| Action | Total interest-bearing savings | Spendable balance |
+| --- | ---: | ---: |
+| Starting balance | $0.00 | $0.00 |
+| Parent records $100.00 in new savings and matches it | $200.00 | $100.00 |
+| Child sends $25.00 of deposited principal to a sibling | $150.00 | $75.00 |
 
-The sibling receives $3.00 but does **not** receive another match. Money remaining in either child's account earns interest. At 5% APY, $100 left untouched for a full year earns approximately $5 in interest. Daily accrual and monthly credits make that growth visible.
+The sibling receives $25.00 but does **not** receive another match. The $25.00 corresponding parent match returns to parent funding. The match remains conditional forever; it earns interest but never becomes spendable. Credited interest and received funds are spent before deposited principal, and accrued interest is not forfeited when principal is removed. Only genuinely new external deposits verified by a parent receive a match; record returned/previously withdrawn cash as a non-matchable redeposit. Money remaining in either child's account earns interest. At 5% APY, $100 left untouched for a full year earns approximately $5 in interest. Daily accrual and monthly credits make that growth visible.
 
-Four separate categories explain the available balance: **deposited**, **received**, **parent match**, and **credited interest**. Lifetime awards and pending interest are shown separately, so children can distinguish money they have earned from money they can spend now.
+Four separate categories explain total savings: **deposited**, **received**, **parent match**, and **credited interest**. Lifetime awards and pending interest are shown separately, so children can distinguish money they have earned from money they can spend now.
 
 ## Features
 
@@ -112,7 +111,7 @@ Browser (responsive HTML/CSS, form submissions)
        Local backup / reconciliation
 ```
 
-The server owns every monetary calculation. Posted money is integer cents; rates are basis points; fractional interest uses high-precision decimal arithmetic. Each journal event has balanced signed legs and an idempotency key. Corrections create new entries instead of editing history. SQLite is deliberately configured for a single-household, single-worker deployment with serialized writes; it is not an enterprise banking architecture.
+The server owns every monetary calculation. Posted money is integer cents; rates are basis points; fractional interest uses high-precision decimal arithmetic. Each journal event has balanced signed legs and an idempotency key. Immutable lot movements track the conditional match at each deposit’s original rate, including rounding and reversal. Corrections create new entries instead of editing history. SQLite is deliberately configured for a single-household, single-worker deployment with serialized writes; it is not an enterprise banking architecture.
 
 ### Repository map
 

@@ -33,7 +33,7 @@ Support multiple named parent admin accounts under the same household if desired
 A friendly logo and one short sign-in screen: username/alias, password, show/hide control, sign in. Provide generic errors. All accounts are created privately by an admin. A child who forgets their password asks a parent for a reset.
 
 ### Dashboard (one screen)
-- Main balance in large type: **Available to spend or send**.
+- Main balance in large type: **Total savings**; separately display **Spendable now**, excluding conditional match.
 - A compact, clear breakdown: money you deposited (remaining), money received, parent match remaining, interest credited (remaining).
 - Show lifetime deposits, lifetime match awarded and lifetime interest earned, distinctly labeled so they are not mistaken for available funds. Display current APY and interest accrued but not yet credited separately.
 - Savings-motivation card: "Every $1 you deposit earns $1 from the Bank of Mom and Dad" when the match is 100%. Show actual configured rate; zero means matching is off.
@@ -64,8 +64,8 @@ Separate admin login and admin dashboard (no hidden button as the security bound
 
 ## 5. Business defaults (owner can adjust)
 
-- New outside cash recorded by parent is eligible for match; initial/imported balances, sibling transfers, payments, withdrawals, adjustments, interest, and matches themselves are not.
-- Match is 100% by default. Apply the currently effective rate to each qualifying deposit, explicitly preview it. Record deposits and match as separate ledger lines. No vesting or time lock in MVP: parent match is spendable, as is posted interest. Future locked-match features require separate policy and migration.
+- Verified genuinely new outside cash recorded by parent is eligible for match, excluding already withdrawn funds; initial/imported balances, sibling transfers, payments, withdrawals, adjustments, interest, and matches themselves are not.
+- Match is 100% by default. Apply the currently effective rate to each qualifying deposit, explicitly preview it. Record deposits and match as separate ledger lines. Parent match remains conditional forever: it is never spendable, and removing original deposited principal forfeits the corresponding per-deposit amount at its original rate. Credited interest and received money are spent before principal. Previously accrued interest is never forfeited. No time-based vesting.
 - Interest accrues daily on total eligible posted balance plus unposted accrued interest (including parent match and received funds), credited monthly. See [ledger rules](LEDGER.md). Pending/unposted interest is not spendable.
 - No overdrafts, fees, investment risk, automatic external payment, real-world bank links, or loans. Use House as an explicit ledger destination instead of pretending the app can pay merchants.
 - Admin settings are prospective; the app must not silently change historical interest or match.

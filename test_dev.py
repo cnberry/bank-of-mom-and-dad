@@ -91,7 +91,7 @@ class DemoTest(unittest.TestCase):
                 seed_demo(db);seed_demo(db)
                 demo=db.execute("SELECT id FROM users WHERE alias='demo' AND demo=1").fetchone()[0]
                 a=acct(db,demo)["id"]
-                self.assertEqual(balance(db,a),3705);self.assertEqual(balance(db,k),0)
+                self.assertEqual(balance(db,a),3410);self.assertEqual(balance(db,k),0)
                 with self.assertRaises(BankError):transfer(db,demo,a,k,100,"forbidden")
                 with self.assertRaises(BankError):transfer(db,kid,k,a,100,"forbidden2")
             def login(c,alias,password):
@@ -111,7 +111,7 @@ class DemoTest(unittest.TestCase):
                 with c.session_transaction() as s:csrf=s["csrf"]
                 self.assertEqual(c.post("/demo",data=dict(csrf=csrf)).status_code,302)
                 page=c.get("/app").data
-                self.assertIn(b"$37.05",page);self.assertIn(b"Demo friend",page);self.assertNotIn(b'>Kid</option>',page)
+                self.assertIn(b"$34.10",page);self.assertIn(b"Demo friend",page);self.assertNotIn(b'>Kid</option>',page)
             secure=create_app(path,testing=True,dev=False)
             with secure.test_client() as c:
                 c.get("/login")
@@ -138,7 +138,7 @@ class DemoCLITest(unittest.TestCase):
                 subprocess.run(cmd+[str(dev),"demo"],env=env,capture_output=True,check=True)
             with tx(dev/"bank.sqlite3") as db:
                 u=db.execute("SELECT id FROM users WHERE alias='demo' AND demo=1").fetchone()
-                self.assertEqual(balance(db,acct(db,u["id"])["id"]),3705)
+                self.assertEqual(balance(db,acct(db,u["id"])["id"]),3410)
                 self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0],3)
                 self.assertEqual(db.execute("SELECT count(*) FROM users WHERE demo=0").fetchone()[0],0)
 

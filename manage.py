@@ -1,7 +1,7 @@
 import argparse, os, sqlite3, getpass
 from pathlib import Path
 from datetime import datetime
-from bank import init, tx, add_user, accrue_all, connect, balances, token, BankError, seed_demo
+from bank import init, tx, add_user, accrue_all, connect, balances, token, BankError, seed_demo, assert_lots
 os.umask(0o077)
 parser=argparse.ArgumentParser()
 parser.add_argument("--data",default=os.environ.get("BANK_DATA",str(Path.home()/".local/share/bank-of-mom-and-dad")))
@@ -42,6 +42,7 @@ elif args.command=="reconcile":
         bad=db.execute("SELECT event FROM legs GROUP BY event HAVING SUM(cents)!=0 OR COUNT(*)<2").fetchall()
         for a in db.execute("SELECT id FROM accounts WHERE kind='CHILD'").fetchall():
             if min(balances(db,a[0]).values())<0:bad.append(a)
+            assert_lots(db,a[0])
         integrity=db.execute("PRAGMA integrity_check").fetchone()[0]
         if bad or integrity!="ok":raise SystemExit("Ledger integrity failed")
     print("Ledger integrity OK")

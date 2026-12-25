@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, actor INTEGER REFERENCES users(id), effective TEXT NOT NULL, processed TEXT NOT NULL, memo TEXT NOT NULL, rate INTEGER, idem TEXT NOT NULL UNIQUE, request_hash TEXT NOT NULL, reversal_of INTEGER UNIQUE REFERENCES events(id));
 CREATE TABLE IF NOT EXISTS legs(event INTEGER NOT NULL REFERENCES events(id), account INTEGER NOT NULL REFERENCES accounts(id), bucket TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents != 0));
 CREATE INDEX IF NOT EXISTS legs_account ON legs(account,event);
+CREATE TABLE IF NOT EXISTS match_lots(id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts(id), source_event INTEGER REFERENCES events(id), original_principal INTEGER NOT NULL CHECK(original_principal>=0), original_match INTEGER NOT NULL CHECK(original_match>=0), base_principal INTEGER NOT NULL CHECK(base_principal>=0), base_match INTEGER NOT NULL CHECK(base_match>=0));
+CREATE TABLE IF NOT EXISTS lot_moves(event INTEGER NOT NULL REFERENCES events(id),lot INTEGER NOT NULL REFERENCES match_lots(id),principal INTEGER NOT NULL,matched INTEGER NOT NULL,PRIMARY KEY(event,lot));
+CREATE TRIGGER IF NOT EXISTS lots_no_edit BEFORE UPDATE ON match_lots BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER IF NOT EXISTS lots_no_delete BEFORE DELETE ON match_lots BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER IF NOT EXISTS moves_no_edit BEFORE UPDATE ON lot_moves BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER IF NOT EXISTS moves_no_delete BEFORE DELETE ON lot_moves BEGIN SELECT RAISE(ABORT,'immutable'); END;
 CREATE TABLE IF NOT EXISTS accrual(account INTEGER REFERENCES accounts(id), day TEXT NOT NULL, balance INTEGER NOT NULL, rate INTEGER NOT NULL, delta TEXT NOT NULL, remainder TEXT NOT NULL, PRIMARY KEY(account,day));
 CREATE TABLE IF NOT EXISTS monthly(account INTEGER REFERENCES accounts(id),month TEXT,event INTEGER REFERENCES events(id),PRIMARY KEY(account,month));
 CREATE TABLE IF NOT EXISTS policies(kind TEXT NOT NULL, effective TEXT NOT NULL, rate INTEGER NOT NULL, actor INTEGER REFERENCES users(id), PRIMARY KEY(kind,effective));
@@ -93,6 +99,7 @@ def init(path):
             if not db.execute("SELECT 1 FROM accounts WHERE kind=?",(kind,)).fetchone(): db.execute("INSERT INTO accounts(name,kind,opened) VALUES(?,?,?)",(kind.title(),kind,day()))
         db.execute("INSERT OR IGNORE INTO policies VALUES('APY','0000-01-01',500,NULL)")
         db.execute("INSERT OR IGNORE INTO policies VALUES('MATCH','0000-01-01',10000,NULL)")
+        migrate_lots(db)
 def policy(db,kind,at=None):
     return db.execute("SELECT rate FROM policies WHERE kind=? AND effective<=? ORDER BY effective DESC LIMIT 1",(kind,at or (day() if kind=="APY" else stamp()))).fetchone()[0]
 def acct(db,uid):
@@ -112,13 +119,118 @@ def balances(db,aid,through=None):
     b.update({r["bucket"]:r["n"] for r in db.execute(q,args)})
     return b
 def balance(db,aid,through=None): return sum(balances(db,aid,through).values())
+def spendable(db,aid):
+    b=balances(db,aid)
+    return sum(b[k] for k in ("RECEIVED","INTEREST","DEPOSIT"))
+
+def rounded_match(p,original_p,original_m):
+    if not original_p:return 0
+    return (p*original_m*2+original_p)//(2*original_p)
+
+def lots(db,aid):
+    return db.execute("""SELECT l.*,l.base_principal+COALESCE(SUM(m.principal),0) p,
+        l.base_match+COALESCE(SUM(m.matched),0) m FROM match_lots l
+        LEFT JOIN lot_moves m ON m.lot=l.id WHERE l.account=? GROUP BY l.id ORDER BY l.id""",(aid,)).fetchall()
+
+def assert_lots(db,aid):
+    rows=lots(db,aid); b=balances(db,aid)
+    if any(not 0<=r['p']<=r['original_principal'] or not 0<=r['m']<=r['original_match'] for r in rows):
+        raise BankError("Deposit lot balance is inconsistent.")
+    if any(r["original_principal"] and r["m"]!=rounded_match(r["p"],r["original_principal"],r["original_match"]) for r in rows):
+        raise BankError("Deposit lot match is inconsistent; reverse a later receipt first.")
+    if sum(r['p'] for r in rows)!=b['DEPOSIT'] or sum(r['m'] for r in rows)!=b['MATCH']:
+        raise BankError("Deposit lots do not match the ledger.")
+
+def migrate_lots(db):
+    """Preserve immutable old events and current balances; reconstruct surviving FIFO principal."""
+    if db.execute("SELECT 1 FROM settings WHERE key='conditional_match_v1'").fetchone():return
+    for a in db.execute("SELECT id FROM accounts WHERE kind='CHILD' ORDER BY id").fetchall():
+        aid=a['id']; b=balances(db,aid); pending=[]
+        entries=db.execute("""SELECT e.id, COALESCE(SUM(CASE WHEN l.bucket='DEPOSIT' THEN l.cents ELSE 0 END),0) p,
+            COALESCE(SUM(CASE WHEN l.bucket='MATCH' THEN l.cents ELSE 0 END),0) m
+            FROM events e JOIN legs l ON l.event=e.id WHERE l.account=? GROUP BY e.id ORDER BY e.id""",(aid,)).fetchall()
+        for row in entries:
+            p,m=row['p'],row['m']
+            if p>0:pending.append([row['id'],p,max(m,0),p])
+            elif p<0:
+                remain=-p
+                for lot in pending:
+                    take=min(lot[3],remain);lot[3]-=take;remain-=take
+                if remain:raise BankError("Cannot migrate inconsistent deposit history.")
+        live=[l for l in pending if l[3]]
+        if sum(l[3] for l in live)!=b['DEPOSIT']:raise BankError("Cannot migrate deposit balance.")
+        remaining=b['MATCH']
+        allocations=[]
+        for e,op,om,cp in live:
+            cm=min(remaining,rounded_match(cp,op,om));remaining-=cm
+            allocations.append([e,op,om,cp,cm])
+        # Legacy spent principal could leave extra match. Preserve it, never rewrite history;
+        # attach remaining bonus to the surviving oldest principal, or lock an orphan separately.
+        if remaining and allocations:
+            allocations[0][4]+=remaining;remaining=0
+        for e,op,om,cp,cm in allocations:
+            if cm!=rounded_match(cp,op,om):op,om=cp,cm
+            db.execute("INSERT INTO match_lots(account,source_event,original_principal,original_match,base_principal,base_match) VALUES(?,?,?,?,?,?)",(aid,e,op,om,cp,cm))
+        if remaining:
+            db.execute("INSERT INTO match_lots(account,original_principal,original_match,base_principal,base_match) VALUES(?,0,?,0,?)",(aid,remaining,remaining))
+        assert_lots(db,aid)
+    db.execute("INSERT INTO settings VALUES('conditional_match_v1','1')")
+
+def principal_plan(db,aid,n):
+    remaining=n; forfeited=0; moves=[]
+    for r in lots(db,aid):
+        p,m=r['p'],r['m']; take=min(p,remaining)
+        if take:
+            # Cumulative rounding against the original award means split withdrawals
+            # remove exactly the same cents as one withdrawal.
+            revised=rounded_match(p-take,r['original_principal'],r['original_match'])
+            lost=m-revised
+            if lost<0:raise BankError("Deposit lot rates are inconsistent.")
+            moves.append((r['id'],-take,-lost)); forfeited+=lost;remaining-=take
+        if not remaining:break
+    if remaining:raise BankError("Insufficient deposited funds.")
+    return moves,forfeited
+
+def spending_plan(db,aid,n):
+    b=balances(db,aid); output=[]; remaining=n
+    if n>spendable(db,aid):raise BankError("Insufficient spendable funds. Parent matching is savings-only.")
+    for k in ("RECEIVED","INTEREST"):
+        take=min(remaining,b[k]);remaining-=take
+        if take:output.append((aid,k,-take))
+    moves, lost=principal_plan(db,aid,remaining)
+    if remaining:output.append((aid,"DEPOSIT",-remaining))
+    if lost:
+        output.extend([(aid,"MATCH",-lost),(counterpart(db,"FUNDING",is_demo(db,aid)),"CASH",lost)])
+    return output,moves,lost
+
+def adjustment_plan(db,aid,bucket,amount):
+    if bucket=="MATCH":raise BankError("Conditional match can only change with deposited principal.")
+    if balances(db,aid)[bucket]+amount<0:raise BankError("Insufficient bucket balance.")
+    legs=[(aid,bucket,amount),(counterpart(db,"FUNDING",is_demo(db,aid)),"CASH",-amount)]
+    moves=[]; lost=0
+    if bucket=="DEPOSIT" and amount<0:
+        moves,lost=principal_plan(db,aid,-amount)
+        if lost:legs.extend([(aid,"MATCH",-lost),(counterpart(db,"FUNDING",is_demo(db,aid)),"CASH",lost)])
+    return legs,moves,lost
+
 def audit(db,actor,action,target):
     db.execute("INSERT INTO audit(time,actor,action,target) VALUES(?,?,?,?)",(stamp(),actor,action,str(target)))
 def existing(db,idem,req):
     r=db.execute("SELECT id,request_hash FROM events WHERE idem=?",(idem,)).fetchone()
     if r and r["request_hash"]!=req: raise BankError("This request ID was already used for a different operation.")
     return r["id"] if r else None
-def post(db,kind,actor,legs,idem,req,memo="",rate=None,effective=None,reversal=None):
+def post(db,kind,actor,legs,idem,req,memo="",rate=None,effective=None,reversal=None,movements=None):
+    db.execute("SAVEPOINT ledger_post")
+    try:
+        result=_post(db,kind,actor,legs,idem,req,memo,rate,effective,reversal,movements)
+        db.execute("RELEASE ledger_post")
+        return result
+    except BaseException:
+        db.execute("ROLLBACK TO ledger_post")
+        db.execute("RELEASE ledger_post")
+        raise
+
+def _post(db,kind,actor,legs,idem,req,memo="",rate=None,effective=None,reversal=None,movements=None):
     old=existing(db,idem,req)
     if old: return old
     combined={}
@@ -133,15 +245,21 @@ def post(db,kind,actor,legs,idem,req,memo="",rate=None,effective=None,reversal=N
     cur=db.execute("INSERT INTO events(kind,actor,effective,processed,memo,rate,idem,request_hash,reversal_of) VALUES(?,?,?,?,?,?,?,?,?)",(kind,actor,effective or day(),stamp(),memo[:120],rate,idem,req,reversal))
     eid=cur.lastrowid
     db.executemany("INSERT INTO legs VALUES(?,?,?,?)",[(eid,a,b,n) for (a,b),n in combined.items()])
+    moves=list(movements or [])
+    affected={a for a,b in combined if db.execute("SELECT kind FROM accounts WHERE id=?",(a,)).fetchone()[0]=="CHILD"}
+    if reversal is None:
+        for aid in affected:
+            principal=combined.get((aid,"DEPOSIT"),0); matched=combined.get((aid,"MATCH"),0)
+            if principal>0:
+                if matched<0:raise BankError("Invalid deposit lot.")
+                lot=db.execute("INSERT INTO match_lots(account,source_event,original_principal,original_match,base_principal,base_match) VALUES(?,?,?,?,0,0)",(aid,eid,principal,matched)).lastrowid
+                moves.append((lot,principal,matched))
+    if moves:db.executemany("INSERT INTO lot_moves(event,lot,principal,matched) VALUES(?,?,?,?)",[(eid,*m) for m in moves])
+    for aid in affected: assert_lots(db,aid)
     audit(db,actor,kind,eid)
     return eid
 def split(db,aid,n):
-    b=balances(db,aid); out=[]
-    if sum(b.values())<n: raise BankError("Insufficient available funds.")
-    for k in BUCKETS:
-        take=min(n,b[k]); n-=take
-        if take: out.append((aid,k,-take))
-    return out
+    return spending_plan(db,aid,n)[0]
 def accrue(db,aid,today=None):
     today=date.fromisoformat(today or day())
     opened=date.fromisoformat(db.execute("SELECT opened FROM accounts WHERE id=?",(aid,)).fetchone()[0])
@@ -175,7 +293,7 @@ def deposit(db,actor,aid,n,eligible,idem,match_expected=None,memo=""):
     m=int((Decimal(n)*r/10000).quantize(Decimal(1),rounding=ROUND_HALF_UP))
     if match_expected is not None and m!=match_expected: raise BankError("Match changed. Preview the deposit again.")
     return post(db,"DEPOSIT" if eligible else "OPENING",actor,[(aid,"DEPOSIT",n),(counterpart(db,"EXTERNAL",is_demo(db,aid)),"CASH",-n),(aid,"MATCH",m),(counterpart(db,"FUNDING",is_demo(db,aid)),"CASH",-m)],idem,req,memo,r)
-def transfer(db,actor,aid,dest,n,idem,memo="",kind="TRANSFER"):
+def transfer(db,actor,aid,dest,n,idem,memo="",kind="TRANSFER",forfeit_expected=None):
     req=digest([kind,aid,dest,n,memo]); old=existing(db,idem,req)
     if old:return old
     if dest==aid: raise BankError("Choose another recipient.")
@@ -186,7 +304,9 @@ def transfer(db,actor,aid,dest,n,idem,memo="",kind="TRANSFER"):
     if not r or (r["kind"]=="CHILD" and not r["active"]) or r["kind"] not in (("EXTERNAL",) if kind=="WITHDRAWAL" else ("CHILD","HOUSE")): raise BankError("Recipient unavailable.")
     accrue(db,aid)
     if r["kind"]=="CHILD": accrue(db,dest)
-    return post(db,kind,actor,split(db,aid,n)+[(dest,"RECEIVED" if r["kind"]=="CHILD" else "CASH",n)],idem,req,memo)
+    legs,moves,lost=spending_plan(db,aid,n)
+    if forfeit_expected is not None and lost!=forfeit_expected:raise BankError("Match removal changed. Please review the transfer again.")
+    return post(db,kind,actor,legs+[(dest,"RECEIVED" if r["kind"]=="CHILD" else "CASH",n)],idem,req,memo,movements=moves)
 def reverse(db,actor,eid,idem,memo):
     if not memo.strip():raise BankError("A correction reason is required.")
     req=digest(["reverse",eid,memo]);old=existing(db,idem,req)
@@ -195,7 +315,18 @@ def reverse(db,actor,eid,idem,memo):
     if not original or original[0]=="REVERSAL" or db.execute("SELECT 1 FROM events WHERE reversal_of=?",(eid,)).fetchone():raise BankError("Event cannot be reversed.")
     accrue_all(db)
     legs=[(r["account"],r["bucket"],-r["cents"]) for r in db.execute("SELECT * FROM legs WHERE event=?",(eid,))]
-    return post(db,"REVERSAL",actor,legs,idem,req,memo,reversal=eid)
+    moves=[(r['lot'],-r['principal'],-r['matched']) for r in db.execute("SELECT * FROM lot_moves WHERE event=?",(eid,))]
+    if not moves and any(b in ("DEPOSIT","MATCH") for a,b,n in legs):
+        # A pre-upgrade receipt can be reversed only if original surviving lot is intact.
+        if original[0] not in ("DEPOSIT","OPENING"):raise BankError("Legacy principal transaction requires a documented correction.")
+        for aid,b,n in legs:
+            if b=="DEPOSIT" and n<0:
+                candidates=[r for r in lots(db,aid) if r['source_event']==eid]
+                match=-sum(v for a,k,v in legs if a==aid and k=="MATCH")
+                if len(candidates)!=1 or candidates[0]['p']!=-n or candidates[0]['m']!=match:
+                    raise BankError("Original deposit lot is no longer intact.")
+                moves.append((candidates[0]['id'],n,-match))
+    return post(db,"REVERSAL",actor,legs,idem,req,memo,reversal=eid,movements=moves)
 def add_user(db,actor,alias,name,pw,role="CHILD",reset=True,dev=False,claimed=True,demo=False):
     alias=alias_norm(alias); name=name.strip()
     if not name or len(name)>40: raise BankError("Enter a display name.")
@@ -212,7 +343,7 @@ def summary(db,aid):
     totals={}
     for bucket,kind in [("DEPOSIT","DEPOSIT"),("INTEREST","INTEREST"),("MATCH","DEPOSIT")]:
         totals[bucket]=db.execute("""SELECT COALESCE(SUM(l.cents),0) FROM legs l JOIN events e ON l.event=e.id LEFT JOIN events orig ON e.reversal_of=orig.id WHERE l.account=? AND l.bucket=? AND (e.kind=? OR (e.kind='REVERSAL' AND orig.kind=?))""",(aid,bucket,kind,kind)).fetchone()[0]
-    return dict(b=b,available=sum(b.values()),pending=int(pending),totals=totals)
+    return dict(b=b,available=sum(b.values())-b["MATCH"],savings=sum(b.values()),pending=int(pending),totals=totals)
 def history(db,aid=None):
     q="""SELECT e.id,e.kind,e.effective,e.processed,e.memo,e.rate,e.reversal_of,a.name, l.bucket,l.cents FROM events e JOIN legs l ON e.id=l.event JOIN accounts a ON a.id=l.account"""
     where=" WHERE l.account=?" if aid is not None else " WHERE a.demo=0"
@@ -384,7 +515,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
     def admin():
         with tx(dbpath) as db:
             ps=people(db); children=[(a,summary(db,a["id"])) for a in ps]
-            return page("admin",children=children,total=sum(s["available"] for a,s in children),house=balance(db,counterpart(db,"HOUSE")),apy=policy(db,"APY"),match=policy(db,"MATCH"),scheduled=db.execute("SELECT effective,rate FROM policies WHERE kind='APY' AND effective>? ORDER BY effective",(day(),)).fetchall(),recipients=recipients(db),rows=history(db))
+            return page("admin",children=children,total=sum(s["savings"] for a,s in children),house=balance(db,counterpart(db,"HOUSE")),apy=policy(db,"APY"),match=policy(db,"MATCH"),scheduled=db.execute("SELECT effective,rate FROM policies WHERE kind='APY' AND effective>? ORDER BY effective",(day(),)).fetchall(),recipients=recipients(db),rows=history(db))
     def number(key):
         try:return int(request.form[key])
         except (KeyError,ValueError):raise BankError("Invalid account or operation.")
@@ -405,24 +536,27 @@ def create_app(data=None,network=None,testing=False,dev=False):
             s=summary(db,aid); before=s["available"]
             if kind in ("DEPOSIT","OPENING"):
                 m=int((Decimal(n)*policy(db,"MATCH")/10000).quantize(Decimal(1),rounding=ROUND_HALF_UP)) if kind=="DEPOSIT" else 0
-                info["expected"]=m; after=before+n+m
-                detail=f"Deposit to {name}: {money(n)}, parent match {money(m)}."
+                info["expected"]=m; after=before+n
+                detail=f"Deposit to {name}: {money(n)}, conditional parent match {money(m)}."
+                savings_after=s["savings"]+n+m; forfeited=0
             elif kind in ("TRANSFER","WITHDRAWAL"):
                 dest=counterpart(db,"EXTERNAL") if kind=="WITHDRAWAL" else number("dest")
                 if dest==aid or (kind=="TRANSFER" and dest not in [r[0] for r in recipients(db,aid)]):raise BankError("Recipient unavailable.")
-                split(db,aid,n); info["dest"]=dest; after=before-n
+                _,_,forfeited=spending_plan(db,aid,n); info["dest"]=dest; info["forfeit"]=forfeited; after=before-n
+                savings_after=s["savings"]-n-forfeited
                 target=db.execute("SELECT name FROM accounts WHERE id=?",(dest,)).fetchone()[0]
                 detail=f"{name} sends {money(n)} to {target}."
             elif kind=="ADJUSTMENT":
                 bucket=request.form.get("bucket");sign=number("sign")
                 if bucket not in BUCKETS or sign not in (-1,1) or not memo.strip():raise BankError("A reason and valid bucket are required.")
-                if s["b"][bucket]+n*sign<0:raise BankError("Insufficient bucket balance.")
-                info.update(bucket=bucket,sign=sign);after=before+sign*n
+                _,_,forfeited=adjustment_plan(db,aid,bucket,n*sign)
+                info.update(bucket=bucket,sign=sign,forfeit=forfeited);after=before+sign*n
+                savings_after=s["savings"]+sign*n-forfeited
                 detail=f"Non-matchable adjustment to {name} {LABEL[bucket]}: {money(n*sign)}."
             else:raise BankError("Unknown operation.")
         # signed, session-specific preview; confirmed data cannot be modified by browser.
         session["preview"]=info
-        return page("preview",detail=detail,before=before,after=after,preview_id=idem)
+        return page("preview",detail=detail,before=before,after=after,savings_before=s["savings"],savings_after=savings_after,forfeited=forfeited,preview_id=idem)
     @app.post("/confirm")
     @require()
     def confirm():
@@ -433,12 +567,21 @@ def create_app(data=None,network=None,testing=False,dev=False):
         with tx(dbpath) as db:
             if g.user["role"]=="CHILD" and acct(db,actor)["id"]!=aid:abort(403)
             if kind in ("DEPOSIT","OPENING"):eid=deposit(db,actor,aid,n,kind=="DEPOSIT",idem,info["expected"],memo)
-            elif kind in ("TRANSFER","WITHDRAWAL"):eid=transfer(db,actor,aid,info["dest"],n,idem,memo,kind)
+            elif kind in ("TRANSFER","WITHDRAWAL"):
+                if "forfeit" not in info:raise BankError("Please review this transfer again under the updated bank rules.")
+                eid=transfer(db,actor,aid,info["dest"],n,idem,memo,kind,info.get("forfeit"))
             elif kind=="ADJUSTMENT":
                 accrue(db,aid);amount=n*info["sign"];req=digest(info)
-                eid=post(db,kind,actor,[(aid,info["bucket"],amount),(counterpart(db,"FUNDING"),"CASH",-amount)],idem,req,memo)
+                old=existing(db,idem,req)
+                if old:eid=old
+                else:
+                    legs,moves,lost=adjustment_plan(db,aid,info["bucket"],amount)
+                    if lost!=info.get("forfeit",0):raise BankError("Match removal changed. Please review again.")
+                    eid=post(db,kind,actor,legs,idem,req,memo,movements=moves)
             else:abort(400)
-        flash(f"Transaction recorded. Receipt #{eid}.")
+        with tx(dbpath) as db:
+            lost=-db.execute("SELECT COALESCE(SUM(cents),0) FROM legs WHERE event=? AND account=? AND bucket='MATCH' AND cents<0",(eid,aid)).fetchone()[0]
+        flash(f"Transaction recorded. Receipt #{eid}."+ (f" Conditional match removed: {money(lost)}." if lost else ""))
         return redirect(url_for("home"))
     @app.post("/admin/users")
     @require("ADMIN")
@@ -494,6 +637,10 @@ def create_app(data=None,network=None,testing=False,dev=False):
         with tx(dbpath) as db:
             accrue_all(db)
             broken=db.execute("SELECT e.id FROM events e LEFT JOIN legs l ON e.id=l.event GROUP BY e.id HAVING COALESCE(SUM(l.cents),1)!=0 OR COUNT(l.event)<2").fetchall()
-            bad=[a["name"] for a in people(db) if min(balances(db,a["id"]).values())<0]
+            bad=[]
+            for a in people(db):
+                try:assert_lots(db,a["id"])
+                except BankError:bad.append(a["name"]);continue
+                if min(balances(db,a["id"]).values())<0:bad.append(a["name"])
             return page("reconcile",broken=broken,bad=bad)
     return app

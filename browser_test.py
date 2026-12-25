@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory() as d:
                 pg.wait_for_url("**/admin")
             pg.get_by_label("Amount ($)").fill("20")
             pg.get_by_role("button",name="Review transaction").click()
-            pg.get_by_text("Deposit to Kid A: $20.00, parent match $20.00.").wait_for()
+            pg.get_by_text("Deposit to Kid A: $20.00, conditional parent match $20.00.").wait_for()
             art(pg)
             pg.get_by_role("button",name="Confirm transaction").click()
             pg.get_by_text("Receipt #1.",exact=False).wait_for()
@@ -79,13 +79,15 @@ with tempfile.TemporaryDirectory() as d:
             pg.get_by_label("To").select_option(label="Kid B")
             pg.get_by_label("Amount ($)").fill("7.50")
             pg.get_by_role("button",name="Review transfer").click()
+            pg.get_by_text("Conditional match removed:",exact=False).wait_for()
             pg.get_by_role("button",name="Confirm transaction").click()
-            assert pg.locator(".balance").inner_text()=="$32.50"
+            assert pg.locator(".balance").inner_text()=="$25.00"
             pg.get_by_label("To").select_option(label="The House")
             pg.get_by_label("Amount ($)").fill("2")
             pg.get_by_role("button",name="Review transfer").click()
+            pg.get_by_text("Conditional match removed:",exact=False).wait_for()
             pg.get_by_role("button",name="Confirm transaction").click()
-            assert pg.locator(".balance").inner_text()=="$30.50"
+            assert pg.locator(".balance").inner_text()=="$21.00"
             assert pg.goto(base+"/admin").status==403
             pg.goto(base+"/app")
             pg.set_viewport_size({"width":1280,"height":800})

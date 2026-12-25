@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory() as d:
             assert pg.locator(".login-hero img").count()==1
             pg.get_by_role("button",name="Try the demo account").click()
             pg.wait_for_url("**/app");art()
-            assert pg.locator(".balance").inner_text()=="$37.05"
+            assert pg.locator(".balance").inner_text()=="$34.10"
             assert pg.locator(".portfolio-card").count()==4
             assert len(set(pg.locator(".portfolio-card img").evaluate_all("imgs => imgs.map(i=>i.src)")))==4
             assert pg.get_by_label("To").locator("option").all_text_contents()==["Demo friend","Demo House"]
@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory() as d:
             pg.get_by_label("Amount ($)").fill("2")
             pg.get_by_role("button",name="Review transfer").click();art()
             pg.get_by_role("button",name="Confirm transaction").click()
-            assert pg.locator(".balance").inner_text()=="$35.05"
+            assert pg.locator(".balance").inner_text()=="$30.10"
             pg.get_by_role("button",name="Sign out").click()
             pg.get_by_text("First time? Create your password").click();art()
             pg.get_by_label("New password").fill("k")

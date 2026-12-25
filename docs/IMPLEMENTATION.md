@@ -11,7 +11,7 @@ The milestones and matrix below are the original specification and acceptance go
 ## Milestone 2 — Ledger
 - Implement event/leg posting service, balance read/reconcile and idempotency. Use integer cents, ACID transaction and concurrent locks.
 - Deposit and match preview + posting; admin adjustment and withdrawal; immutable audit.
-- Child dashboard: four spendable buckets, lifetime totals, available balance, activity.
+- Child dashboard: four savings buckets, three spendable categories, lifetime totals, available balance, activity.
 - Test invariants with many generated transactions and known accounting examples.
 
 ## Milestone 3 — Transfers and policies
@@ -35,14 +35,14 @@ Seed three fictional child accounts (Kid A, Kid B, Kid C), one House account, cl
 
 | Scenario | Required result |
 |---|---|
-| $20.00 deposit @ 100% | Kid A deposit $20.00, match $20.00, available $40.00; one idempotent journal event, separate legs |
+| $20.00 deposit @ 100% | Kid A deposit $20.00, match $20.00, total $40.00, spendable $20.00; one idempotent journal event, separate legs |
 | Duplicate deposit submit | Replay same key returns original receipt, exactly one deposit/match; changed request with same key conflicts |
 | 33.33% match on $10.01 | Match $3.34 using half-up cents; exact rate captured |
 | Change match to 50% | New $10 deposit awards $5; old deposits/matches unchanged |
 | Zero matching/initial balance | No match award for zero setting or opening balance/import |
-| Kid A → B $7.50 | A available $32.50 after initial $40 deposit; B received $7.50; no new match |
-| B → House $2 | B $5.50; House +$2; child total $38; A lifetime match $20 |
-| Spend crosses buckets | Deterministic received/deposit/interest/match split; no negatives; reconcile event legs |
+| Kid A → B $7.50 | A total $25.00, spendable $12.50 after initial $20 deposit + $20 match; B received $7.50; no new match |
+| B → House $2 | B $5.50; House +$2; child total $30.50; A lifetime match $20 |
+| Spend crosses buckets | Deterministic received/interest/FIFO principal split and associated conditional match forfeiture; no negatives; reconcile event legs |
 | Spend more than available / invalid recipient | Rejected, zero financial mutations |
 | Two simultaneous $30 transfers from $40 | At most one succeeds; no negative bucket or duplicate credit |
 | Invalid money formats | Reject negative, zero, nonnumeric, fractional cents, exponent/overflow and amounts over cap |
