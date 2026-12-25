@@ -97,16 +97,18 @@ class Tests(unittest.TestCase):
     def test_migration_preserves_legacy_rows(self):
         with bank.tx(self.path) as db:
             # Simulate legacy data before match lots exist using an isolated temporary DB.
-            db.execute("DELETE FROM settings WHERE key='conditional_match_v1'")
+            db.execute("DELETE FROM settings WHERE key IN ('conditional_match_v1','conditional_match_terms_v2')")
             eid=db.execute("INSERT INTO events(kind,actor,effective,processed,memo,rate,idem,request_hash) VALUES('DEPOSIT',?,?,?,?,10000,'legacy','legacy')",(self.admin,bank.day(),bank.stamp(),"legacy")).lastrowid
             db.executemany("INSERT INTO legs VALUES(?,?,?,?)",[(eid,self.aa,"DEPOSIT",2000),(eid,self.aa,"MATCH",2000),(eid,bank.counterpart(db,"EXTERNAL"),"CASH",-2000),(eid,bank.counterpart(db,"FUNDING"),"CASH",-2000)])
             legacy=db.execute("INSERT INTO events(kind,actor,effective,processed,memo,idem,request_hash) VALUES('TRANSFER',?,?,?,?, 'legacy-spend','legacy-spend')",(self.a,bank.day(),bank.stamp(),"legacy")).lastrowid
             db.executemany("INSERT INTO legs VALUES(?,?,?,?)",[(legacy,self.aa,"DEPOSIT",-300),(legacy,self.bb,"RECEIVED",300)])
-            bank.migrate_lots(db)
+            bank.migrate_lots(db);bank.migrate_lot_terms(db)
             self.assertEqual(bank.balance(db,self.aa),3700)
             self.assertEqual(bank.spendable(db,self.aa),1700)
             self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0],2)
-            bank.transfer(db,self.a,self.aa,self.bb,1700,"new")
+            bank.transfer(db,self.a,self.aa,self.bb,100,"new-partial",forfeit_expected=100)
+            self.assertEqual(bank.balances(db,self.aa)["MATCH"],1900)
+            bank.transfer(db,self.a,self.aa,self.bb,1600,"new",forfeit_expected=1900)
             self.assertEqual(bank.balance(db,self.aa),0)
             self.assertEqual(bank.balance(db,self.bb),2000)
     def login(self,client,alias,pw):

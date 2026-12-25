@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, ac
 CREATE TABLE IF NOT EXISTS legs(event INTEGER NOT NULL REFERENCES events(id), account INTEGER NOT NULL REFERENCES accounts(id), bucket TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents != 0));
 CREATE INDEX IF NOT EXISTS legs_account ON legs(account,event);
 CREATE TABLE IF NOT EXISTS match_lots(id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts(id), source_event INTEGER REFERENCES events(id), original_principal INTEGER NOT NULL CHECK(original_principal>=0), original_match INTEGER NOT NULL CHECK(original_match>=0), base_principal INTEGER NOT NULL CHECK(base_principal>=0), base_match INTEGER NOT NULL CHECK(base_match>=0));
+CREATE TABLE IF NOT EXISTS lot_terms(lot INTEGER PRIMARY KEY REFERENCES match_lots(id), original_principal INTEGER NOT NULL CHECK(original_principal>0), original_match INTEGER NOT NULL CHECK(original_match>=0), legacy_extra INTEGER NOT NULL CHECK(legacy_extra>=0));
+CREATE TRIGGER IF NOT EXISTS terms_no_edit BEFORE UPDATE ON lot_terms BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER IF NOT EXISTS terms_no_delete BEFORE DELETE ON lot_terms BEGIN SELECT RAISE(ABORT,'immutable'); END;
 CREATE TABLE IF NOT EXISTS lot_moves(event INTEGER NOT NULL REFERENCES events(id),lot INTEGER NOT NULL REFERENCES match_lots(id),principal INTEGER NOT NULL,matched INTEGER NOT NULL,PRIMARY KEY(event,lot));
 CREATE TRIGGER IF NOT EXISTS lots_no_edit BEFORE UPDATE ON match_lots BEGIN SELECT RAISE(ABORT,'immutable'); END;
 CREATE TRIGGER IF NOT EXISTS lots_no_delete BEFORE DELETE ON match_lots BEGIN SELECT RAISE(ABORT,'immutable'); END;
@@ -100,6 +103,7 @@ def init(path):
         db.execute("INSERT OR IGNORE INTO policies VALUES('APY','0000-01-01',500,NULL)")
         db.execute("INSERT OR IGNORE INTO policies VALUES('MATCH','0000-01-01',10000,NULL)")
         migrate_lots(db)
+        migrate_lot_terms(db)
 def policy(db,kind,at=None):
     return db.execute("SELECT rate FROM policies WHERE kind=? AND effective<=? ORDER BY effective DESC LIMIT 1",(kind,at or (day() if kind=="APY" else stamp()))).fetchone()[0]
 def acct(db,uid):
@@ -129,14 +133,21 @@ def rounded_match(p,original_p,original_m):
 
 def lots(db,aid):
     return db.execute("""SELECT l.*,l.base_principal+COALESCE(SUM(m.principal),0) p,
-        l.base_match+COALESCE(SUM(m.matched),0) m FROM match_lots l
+        l.base_match+COALESCE(SUM(m.matched),0) m,
+        COALESCE(t.original_principal,l.original_principal) term_p,
+        COALESCE(t.original_match,l.original_match) term_m,
+        COALESCE(t.legacy_extra,0) legacy_extra FROM match_lots l
+        LEFT JOIN lot_terms t ON t.lot=l.id
         LEFT JOIN lot_moves m ON m.lot=l.id WHERE l.account=? GROUP BY l.id ORDER BY l.id""",(aid,)).fetchall()
+
+def lot_match(r,p):
+    return rounded_match(p,r["term_p"],r["term_m"])+(r["legacy_extra"] if p else 0)
 
 def assert_lots(db,aid):
     rows=lots(db,aid); b=balances(db,aid)
     if any(not 0<=r['p']<=r['original_principal'] or not 0<=r['m']<=r['original_match'] for r in rows):
         raise BankError("Deposit lot balance is inconsistent.")
-    if any(r["original_principal"] and r["m"]!=rounded_match(r["p"],r["original_principal"],r["original_match"]) for r in rows):
+    if any(r["original_principal"] and r["m"]!=lot_match(r,r["p"]) for r in rows):
         raise BankError("Deposit lot match is inconsistent; reverse a later receipt first.")
     if sum(r['p'] for r in rows)!=b['DEPOSIT'] or sum(r['m'] for r in rows)!=b['MATCH']:
         raise BankError("Deposit lots do not match the ledger.")
@@ -176,6 +187,25 @@ def migrate_lots(db):
         assert_lots(db,aid)
     db.execute("INSERT INTO settings VALUES('conditional_match_v1','1')")
 
+def migrate_lot_terms(db):
+    """Keep historical surplus locked separately until its original lot is exhausted.
+    Original receipt rate, not the grandfathered excess, governs partial forfeiture.
+    """
+    if db.execute("SELECT 1 FROM settings WHERE key='conditional_match_terms_v2'").fetchone():return
+    for a in db.execute("SELECT id FROM accounts WHERE kind='CHILD'").fetchall():
+        for r in lots(db,a['id']):
+            if not r['base_principal'] or not r['source_event'] or not r['p']:continue
+            old=db.execute("""SELECT COALESCE(SUM(CASE WHEN bucket='DEPOSIT' THEN cents ELSE 0 END),0) p,
+                COALESCE(SUM(CASE WHEN bucket='MATCH' THEN cents ELSE 0 END),0) m
+                FROM legs WHERE event=? AND account=?""",(r['source_event'],a['id'])).fetchone()
+            op,om=old['p'],max(old['m'],0)
+            if op<r['p'] or op<=0:continue
+            extra=r['m']-rounded_match(r['p'],op,om)
+            if extra>0:
+                db.execute("INSERT INTO lot_terms VALUES(?,?,?,?)",(r['id'],op,om,extra))
+        assert_lots(db,a['id'])
+    db.execute("INSERT INTO settings VALUES('conditional_match_terms_v2','1')")
+
 def principal_plan(db,aid,n):
     remaining=n; forfeited=0; moves=[]
     for r in lots(db,aid):
@@ -183,7 +213,7 @@ def principal_plan(db,aid,n):
         if take:
             # Cumulative rounding against the original award means split withdrawals
             # remove exactly the same cents as one withdrawal.
-            revised=rounded_match(p-take,r['original_principal'],r['original_match'])
+            revised=lot_match(r,p-take)
             lost=m-revised
             if lost<0:raise BankError("Deposit lot rates are inconsistent.")
             moves.append((r['id'],-take,-lost)); forfeited+=lost;remaining-=take

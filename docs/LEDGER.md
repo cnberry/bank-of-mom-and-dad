@@ -35,7 +35,7 @@ Lot movements are append-only and tied to the same event. Reversal restores/remo
 
 ### Legacy migration
 
-The conditional-match upgrade does not rewrite existing journal entries or change prior posted balances. It reconstructs remaining FIFO deposit lots from prior ledger activity. Historical matching excess left by the old spendable-match policy is preserved, associated proportionally with the remaining oldest principal, or locked as legacy savings if no principal remains. Future new lots use their original award ratio; migration does not retroactively forfeit match or interest. Legacy receipts with non-reconstructable principal movements require a documented correction, not an automatic reversal. Reconciliation verifies lot sums and proportions as well as journal legs.
+The conditional-match upgrade does not rewrite existing journal entries or change prior posted balances. It reconstructs remaining FIFO deposit lots from prior ledger activity. Historical matching excess left by the old spendable-match policy is preserved, attached to the remaining oldest principal as a separately tracked grandfathered bonus and released only when that lot is exhausted, or locked as legacy savings if no principal remains. Future partial removals preserve the actual original receipt rate rather than applying the excess as a higher matching rate. Future new lots use their original award ratio; migration does not retroactively forfeit match or interest. Legacy receipts with non-reconstructable principal movements require a documented correction, not an automatic reversal. Reconciliation verifies lot sums and proportions as well as journal legs.
 
 ## 3. Interest
 
