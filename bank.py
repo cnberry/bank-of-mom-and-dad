@@ -202,7 +202,7 @@ def history(db,aid=None):
     where=" WHERE l.account=?" if aid is not None else ""
     return db.execute(q+where+" ORDER BY e.id DESC,l.rowid",(aid,) if aid is not None else ()).fetchall()
 
-def create_app(data=None,network=None,testing=False):
+def create_app(data=None,network=None,testing=False,dev=False):
     app=Flask(__name__)
     data=Path(data or os.environ["BANK_DATA"]); data.mkdir(mode=0o700,parents=True,exist_ok=True)
     dbpath=data/"bank.sqlite3"; init(dbpath)
@@ -213,7 +213,7 @@ def create_app(data=None,network=None,testing=False):
             with os.fdopen(fd,"w") as f:f.write(token())
         except FileExistsError:pass
     app.secret_key=secret.read_text()
-    app.config.update(TESTING=testing,SESSION_COOKIE_SECURE=True,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Strict",MAX_CONTENT_LENGTH=16384)
+    app.config.update(TESTING=testing,BANK_DEV=dev,SESSION_COOKIE_SECURE=not dev,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Strict",MAX_CONTENT_LENGTH=16384)
     net=ipaddress.ip_network(network or os.environ.get("BANK_NETWORK","127.0.0.0/8"))
     app.jinja_env.filters["money"]=money; app.jinja_env.filters["percent"]=percent
     @app.before_request
@@ -245,7 +245,7 @@ def create_app(data=None,network=None,testing=False):
                 return f(*a,**kw)
             return wrapped
         return decorator
-    def page(name,**kw):return render_template(name+".html",csrf=session["csrf"],idem=token(),labels=LABEL,**kw)
+    def page(name,**kw):return render_template(name+".html",csrf=session["csrf"],idem=token(),labels=LABEL,dev=dev,**kw)
     @app.errorhandler(BankError)
     def bad(e):return page("error",message=str(e)),422
     @app.get("/health")
@@ -256,7 +256,7 @@ def create_app(data=None,network=None,testing=False):
             if db.execute("SELECT 1 FROM users WHERE role='ADMIN'").fetchone():abort(404)
             p=data/"bootstrap-token"
             if request.method=="POST":
-                if not p.exists() or not secrets.compare_digest(request.form.get("code",""),p.read_text().strip()):abort(403)
+                if not dev and (not p.exists() or not secrets.compare_digest(request.form.get("code",""),p.read_text().strip())):abort(403)
                 a=add_user(db,None,request.form["alias"],request.form["name"],request.form["password"],"ADMIN",False)
                 db.execute("INSERT OR REPLACE INTO policies VALUES('APY','0000-01-01',?,?)",(rate_bps(request.form["apy"]),a))
                 db.execute("INSERT OR REPLACE INTO policies VALUES('MATCH','0000-01-01',?,?)",(rate_bps(request.form["match"]),a))

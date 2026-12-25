@@ -9,4 +9,4 @@ jobs:
         with:
           python-version: '3.14'
       - run: pip install -r requirements.txt
-      - run: python -m unittest -v test_bank
+      - run: python -m unittest -v test_bank test_dev
