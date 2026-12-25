@@ -59,7 +59,10 @@ def alias_norm(s):
     s=(s or "").strip().lower()
     if not re.fullmatch("[a-z0-9_-]{2,32}",s): raise BankError("Choose an alias of 2–32 letters, numbers, underscores or dashes.")
     return s
-def valid_pw(p, role):
+def valid_pw(p, role, dev=False):
+    if dev:
+        if not p: raise BankError("Enter a password.")
+        return
     if not (14 if role=="ADMIN" else 8)<=len(p)<=256: raise BankError("Use a passphrase at least 14 characters for parents or 8 for children.")
 def connect(path):
     db=sqlite3.connect(path,timeout=30,isolation_level=None)
@@ -182,10 +185,10 @@ def reverse(db,actor,eid,idem,memo):
     accrue_all(db)
     legs=[(r["account"],r["bucket"],-r["cents"]) for r in db.execute("SELECT * FROM legs WHERE event=?",(eid,))]
     return post(db,"REVERSAL",actor,legs,idem,req,memo,reversal=eid)
-def add_user(db,actor,alias,name,pw,role="CHILD",reset=True):
+def add_user(db,actor,alias,name,pw,role="CHILD",reset=True,dev=False):
     alias=alias_norm(alias); name=name.strip()
     if not name or len(name)>40: raise BankError("Enter a display name.")
-    valid_pw(pw,role)
+    valid_pw(pw,role,dev)
     if db.execute("SELECT 1 FROM users WHERE alias=?",(alias,)).fetchone(): raise BankError("Alias is already taken.")
     uid=db.execute("INSERT INTO users(alias,name,role,hash,must_reset) VALUES(?,?,?,?,?)",(alias,name,role,PH.hash(pw),int(reset))).lastrowid
     if role=="CHILD": db.execute("INSERT INTO accounts(name,kind,user_id,opened) VALUES(?,'CHILD',?,?)",(name,uid,day()))
@@ -257,7 +260,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
             p=data/"bootstrap-token"
             if request.method=="POST":
                 if not dev and (not p.exists() or not secrets.compare_digest(request.form.get("code",""),p.read_text().strip())):abort(403)
-                a=add_user(db,None,request.form["alias"],request.form["name"],request.form["password"],"ADMIN",False)
+                a=add_user(db,None,request.form["alias"],request.form["name"],request.form["password"],"ADMIN",False,dev=dev)
                 db.execute("INSERT OR REPLACE INTO policies VALUES('APY','0000-01-01',?,?)",(rate_bps(request.form["apy"]),a))
                 db.execute("INSERT OR REPLACE INTO policies VALUES('MATCH','0000-01-01',?,?)",(rate_bps(request.form["match"]),a))
                 return redirect(url_for("login"))
@@ -275,7 +278,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
                 u=db.execute("SELECT * FROM users WHERE alias=? AND active=1",(alias,)).fetchone()
                 ok=False
                 try:
-                    if u and len(pw)<=256:ok=PH.verify(u["hash"],pw)
+                    if u and (dev or len(pw)<=256):ok=PH.verify(u["hash"],pw)
                 except VerificationError:pass
                 if not ok:
                     db.executemany("INSERT INTO attempts VALUES(?,?)",[(k,stamp()) for k in keys])
@@ -295,7 +298,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
     @require()
     def password():
         if request.method=="POST":
-            p=request.form["password"];valid_pw(p,g.user["role"])
+            p=request.form["password"];valid_pw(p,g.user["role"],dev)
             with tx(dbpath) as db:
                 try: ok=PH.verify(g.user["hash"],request.form["old"])
                 except VerificationError: ok=False
@@ -381,7 +384,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
     @require("ADMIN")
     def users():
         with tx(dbpath) as db:
-            add_user(db,g.user["id"],request.form["alias"],request.form["name"],request.form["password"])
+            add_user(db,g.user["id"],request.form["alias"],request.form["name"],request.form["password"],dev=dev)
         flash("Child account created.");return redirect(url_for("admin"))
     @app.post("/admin/users/update")
     @require("ADMIN")
@@ -391,7 +394,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
             u=db.execute("SELECT * FROM users WHERE id=? AND role='CHILD'",(uid,)).fetchone()
             if not u:raise BankError("Invalid child.")
             if action=="reset":
-                p=request.form["password"];valid_pw(p,"CHILD");db.execute("UPDATE users SET hash=?,must_reset=1 WHERE id=?",(PH.hash(p),uid))
+                p=request.form["password"];valid_pw(p,"CHILD",dev);db.execute("UPDATE users SET hash=?,must_reset=1 WHERE id=?",(PH.hash(p),uid))
             elif action=="toggle":db.execute("UPDATE users SET active=1-active WHERE id=?",(uid,))
             elif action=="transfers":db.execute("UPDATE users SET transfer_enabled=1-transfer_enabled WHERE id=?",(uid,))
             else:raise BankError("Invalid action.")

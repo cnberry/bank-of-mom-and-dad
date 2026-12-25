@@ -23,3 +23,5 @@ Service startup: enable a systemd user service and maintenance timer. Without us
 ### Optional LAN-only development mode
 
 For development on a trusted private LAN only, set `BANK_DEV=1` and use a separate data directory whose name ends in `-dev`. Bind to the specific private IP and retain configured CIDR and host restrictions. Plain HTTP, non-secure session cookies, and token-free first-admin enrollment are intentional **development-only** behavior. Do not enter actual family information, balances, or reused passwords. The banner distinguishes this mode visibly; once an admin is created, setup still closes. Default mode remains TLS with a secure session cookie and a bootstrap code. Switch back by stopping the dev unit and starting the original secure service against its original private data directory. Never copy dev or production data to the public repo.
+
+Development mode accepts any nonempty test password (including a single character) for setup, child accounts and password changes/resets. Passwords are still hashed. Production mode retains its original minimum-length and maximum-length constraints.
