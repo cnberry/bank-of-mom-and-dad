@@ -47,3 +47,35 @@ class ShortPasswordTest(unittest.TestCase):
                 self.assertNotIn(b'minlength',c.get("/password").data)
                 self.assertEqual(c.post("/password",data=dict(csrf=csrf,old="r",password="n")).status_code,302)
                 login("kid","n")
+
+class ClaimTest(unittest.TestCase):
+    def test_claim_once_change_and_secure_disabled(self):
+        from bank import add_user, token, acct, balance
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d); app=create_app(path,testing=True,dev=True)
+            with tx(path/"bank.sqlite3") as db:
+                admin=add_user(db,None,"parent","Parent","test",role="ADMIN",reset=False,dev=True)
+                kid=add_user(db,admin,"kid","Kid",token(),reset=False,dev=True,claimed=False)
+                account=acct(db,kid)["id"];self.assertEqual(balance(db,account),0)
+                self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0],0)
+            with app.test_client() as c:
+                r=c.get("/claim");self.assertIn(b'Kid',r.data);self.assertIn(b'Create your password',r.data)
+                with c.session_transaction() as s:csrf=s["csrf"]
+                data=dict(csrf=csrf,alias="kid",password="a",confirm_password="a")
+                self.assertEqual(c.post("/claim",data=data).status_code,302)
+                self.assertEqual(c.post("/claim",data=data).status_code,422)
+                self.assertEqual(c.post("/claim",data=dict(data,password="b",confirm_password="b")).status_code,422)
+                self.assertNotIn(b'<option value="kid">',c.get("/claim").data)
+                self.assertEqual(c.post("/login",data=dict(csrf=csrf,alias="kid",password="a")).status_code,302)
+                with c.session_transaction() as s:csrf=s["csrf"]
+                self.assertEqual(c.get("/app").status_code,200)
+                self.assertIn(b'Change my password',c.get("/app").data)
+                self.assertEqual(c.post("/password",data=dict(csrf=csrf,old="a",password="z")).status_code,302)
+                c.get("/login")
+                with c.session_transaction() as s:csrf=s["csrf"]
+                self.assertEqual(c.post("/login",data=dict(csrf=csrf,alias="kid",password="z")).status_code,302)
+            with tx(path/"bank.sqlite3") as db:
+                self.assertEqual(balance(db,account),0)
+                self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0],0)
+            secure=create_app(path,testing=True,dev=False)
+            with secure.test_client() as c:self.assertEqual(c.get("/claim").status_code,404)

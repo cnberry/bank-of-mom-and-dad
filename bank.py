@@ -18,7 +18,7 @@ MAX = 10_000_000
 SCHEMA = """
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, alias TEXT UNIQUE NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN('ADMIN','CHILD')), hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, transfer_enabled INTEGER NOT NULL DEFAULT 1, must_reset INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, alias TEXT UNIQUE NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN('ADMIN','CHILD')), hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, transfer_enabled INTEGER NOT NULL DEFAULT 1, must_reset INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 1 CHECK(claimed IN(0,1)));
 CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, user_id INTEGER UNIQUE REFERENCES users(id), opened TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, actor INTEGER REFERENCES users(id), effective TEXT NOT NULL, processed TEXT NOT NULL, memo TEXT NOT NULL, rate INTEGER, idem TEXT NOT NULL UNIQUE, request_hash TEXT NOT NULL, reversal_of INTEGER UNIQUE REFERENCES events(id));
 CREATE TABLE IF NOT EXISTS legs(event INTEGER NOT NULL REFERENCES events(id), account INTEGER NOT NULL REFERENCES accounts(id), bucket TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents != 0));
@@ -84,6 +84,8 @@ def init(path):
     db=connect(path)
     db.execute("PRAGMA journal_mode=WAL"); db.executescript(SCHEMA); db.close()
     with tx(path) as db:
+        if not any(col["name"]=="claimed" for col in db.execute("PRAGMA table_info(users)")):
+            db.execute("ALTER TABLE users ADD COLUMN claimed INTEGER NOT NULL DEFAULT 1 CHECK(claimed IN(0,1))")
         for kind in ("HOUSE","EXTERNAL","FUNDING"):
             if not db.execute("SELECT 1 FROM accounts WHERE kind=?",(kind,)).fetchone(): db.execute("INSERT INTO accounts(name,kind,opened) VALUES(?,?,?)",(kind.title(),kind,day()))
         db.execute("INSERT OR IGNORE INTO policies VALUES('APY','0000-01-01',500,NULL)")
@@ -185,12 +187,13 @@ def reverse(db,actor,eid,idem,memo):
     accrue_all(db)
     legs=[(r["account"],r["bucket"],-r["cents"]) for r in db.execute("SELECT * FROM legs WHERE event=?",(eid,))]
     return post(db,"REVERSAL",actor,legs,idem,req,memo,reversal=eid)
-def add_user(db,actor,alias,name,pw,role="CHILD",reset=True,dev=False):
+def add_user(db,actor,alias,name,pw,role="CHILD",reset=True,dev=False,claimed=True):
     alias=alias_norm(alias); name=name.strip()
     if not name or len(name)>40: raise BankError("Enter a display name.")
+    if not claimed and (not dev or role!="CHILD"): raise BankError("Unclaimed accounts are development-only.")
     valid_pw(pw,role,dev)
     if db.execute("SELECT 1 FROM users WHERE alias=?",(alias,)).fetchone(): raise BankError("Alias is already taken.")
-    uid=db.execute("INSERT INTO users(alias,name,role,hash,must_reset) VALUES(?,?,?,?,?)",(alias,name,role,PH.hash(pw),int(reset))).lastrowid
+    uid=db.execute("INSERT INTO users(alias,name,role,hash,must_reset,claimed) VALUES(?,?,?,?,?,?)",(alias,name,role,PH.hash(pw),int(reset),int(claimed))).lastrowid
     if role=="CHILD": db.execute("INSERT INTO accounts(name,kind,user_id,opened) VALUES(?,'CHILD',?,?)",(name,uid,day()))
     audit(db,actor,"CREATE_USER",uid)
     return uid
@@ -275,7 +278,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
                 keys=["ip:"+request.remote_addr,"alias:"+alias[:32]]
                 counts=[db.execute("SELECT COUNT(*) FROM attempts WHERE key=?",(k,)).fetchone()[0] for k in keys]
                 if max(counts)>=5:return page("login",error="Try again in 15 minutes."),429
-                u=db.execute("SELECT * FROM users WHERE alias=? AND active=1",(alias,)).fetchone()
+                u=db.execute("SELECT * FROM users WHERE alias=? AND active=1 AND claimed=1",(alias,)).fetchone()
                 ok=False
                 try:
                     if u and (dev or len(pw)<=256):ok=PH.verify(u["hash"],pw)
@@ -289,6 +292,26 @@ def create_app(data=None,network=None,testing=False,dev=False):
             return redirect(url_for("home"))
         with tx(dbpath) as db: unconfigured=not db.execute("SELECT 1 FROM users WHERE role='ADMIN'").fetchone()
         return page("login",unconfigured=unconfigured)
+    @app.route("/claim",methods=["GET","POST"])
+    def claim():
+        if not dev: abort(404)
+        if g.user: return redirect(url_for("home"))
+        with tx(dbpath) as db:
+            if not db.execute("SELECT 1 FROM users WHERE role='ADMIN'").fetchone():abort(404)
+            if request.method=="POST":
+                alias=alias_norm(request.form.get("alias",""))
+                password=request.form.get("password","")
+                valid_pw(password,"CHILD",True)
+                if password!=request.form.get("confirm_password",""):raise BankError("Passwords must match.")
+                u=db.execute("SELECT id FROM users WHERE alias=? AND role='CHILD' AND active=1 AND claimed=0",(alias,)).fetchone()
+                if not u:raise BankError("That account is unavailable or already has a password. Sign in or ask a parent.")
+                updated=db.execute("UPDATE users SET hash=?,claimed=1,must_reset=0 WHERE id=? AND claimed=0 AND active=1",(PH.hash(password),u["id"]))
+                if updated.rowcount!=1:raise BankError("That account has already been claimed.")
+                audit(db,u["id"],"CLAIM_ACCOUNT",u["id"])
+                flash("Password saved. Sign in with your new password.")
+                return redirect(url_for("login"))
+            names=db.execute("SELECT alias,name FROM users WHERE role='CHILD' AND active=1 AND claimed=0 ORDER BY name").fetchall()
+        return page("claim",names=names)
     @app.post("/logout")
     def logout():
         if session.get("sid"):
@@ -311,7 +334,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
     @app.get("/")
     @require()
     def home():return redirect(url_for("admin" if g.user["role"]=="ADMIN" else "child"))
-    def people(db):return db.execute("SELECT a.id,a.name,u.id uid,u.alias,u.active,u.transfer_enabled FROM accounts a JOIN users u ON a.user_id=u.id ORDER BY a.id").fetchall()
+    def people(db):return db.execute("SELECT a.id,a.name,u.id uid,u.alias,u.active,u.transfer_enabled,u.claimed FROM accounts a JOIN users u ON a.user_id=u.id ORDER BY a.id").fetchall()
     def recipients(db,aid=None): return [(a["id"],a["name"]) for a in people(db) if a["active"] and a["id"]!=aid]+[(counterpart(db,"HOUSE"),"The House")]
     @app.get("/app")
     @require("CHILD")
@@ -394,7 +417,7 @@ def create_app(data=None,network=None,testing=False,dev=False):
             u=db.execute("SELECT * FROM users WHERE id=? AND role='CHILD'",(uid,)).fetchone()
             if not u:raise BankError("Invalid child.")
             if action=="reset":
-                p=request.form["password"];valid_pw(p,"CHILD",dev);db.execute("UPDATE users SET hash=?,must_reset=1 WHERE id=?",(PH.hash(p),uid))
+                p=request.form["password"];valid_pw(p,"CHILD",dev);db.execute("UPDATE users SET hash=?,must_reset=1,claimed=1 WHERE id=?",(PH.hash(p),uid))
             elif action=="toggle":db.execute("UPDATE users SET active=1-active WHERE id=?",(uid,))
             elif action=="transfers":db.execute("UPDATE users SET transfer_enabled=1-transfer_enabled WHERE id=?",(uid,))
             else:raise BankError("Invalid action.")
