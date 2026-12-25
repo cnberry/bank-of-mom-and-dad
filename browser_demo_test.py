@@ -22,9 +22,12 @@ with tempfile.TemporaryDirectory() as d:
                 pg.wait_for_function("Array.from(document.images).length>0 && Array.from(document.images).every(i=>i.complete && i.naturalWidth>0)")
                 assert pg.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             pg.goto(base+"/login");art()
+            assert pg.locator(".login-hero img").count()==1
             pg.get_by_role("button",name="Try the demo account").click()
             pg.wait_for_url("**/app");art()
             assert pg.locator(".balance").inner_text()=="$37.05"
+            assert pg.locator(".portfolio-card").count()==4
+            assert len(set(pg.locator(".portfolio-card img").evaluate_all("imgs => imgs.map(i=>i.src)")))==4
             assert pg.get_by_label("To").locator("option").all_text_contents()==["Demo friend","Demo House"]
             if os.environ.get("BANK_TEST_SCREENSHOT"):
                 pg.screenshot(path=os.environ["BANK_TEST_SCREENSHOT"],full_page=True)
