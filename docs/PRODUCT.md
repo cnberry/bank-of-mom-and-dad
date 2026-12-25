@@ -1,5 +1,7 @@
 # Product specification
 
+> Original product brief. The working local MVP implements the core workflows; remaining details such as additional statement filters and richer controls are design goals. See the [README](../README.md) for current scope. Development-only setup, child claim and demo flows are deliberately excluded from normal household mode.
+
 ## 1. Purpose
 
 Give children a simple experience of managing savings, earning compound interest, receiving a parent match, and spending or transferring money. The actual cash is handled offline by parents; the website is a record of what the parents owe each child. It never initiates real bank or card payments.

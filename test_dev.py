@@ -16,7 +16,6 @@ class DevModeTest(unittest.TestCase):
                     with tx(Path(d)/"bank.sqlite3") as db:
                         self.assertEqual(db.execute("SELECT count(*) FROM users").fetchone()[0],int(dev))
                     if dev:self.assertEqual(c.get("/setup").status_code,404)
-if __name__=="__main__":unittest.main()
 
 class ShortPasswordTest(unittest.TestCase):
     def test_short_dev_passwords_and_production_constraints(self):
@@ -119,3 +118,28 @@ class DemoTest(unittest.TestCase):
                 with c.session_transaction() as s:csrf=s["csrf"]
                 self.assertEqual(c.post("/demo",data=dict(csrf=csrf)).status_code,404)
                 self.assertEqual(c.post("/login",data=dict(csrf=csrf,alias="demo",password="demo")).status_code,401)
+
+class DemoCLITest(unittest.TestCase):
+    def test_demo_seed_requires_explicit_dev_and_is_idempotent(self):
+        import os, subprocess, sys
+        from bank import balance, acct
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d); secure=base/"secure"; dev=base/"example-dev"
+            env=os.environ.copy(); env.pop("BANK_DEV",None)
+            cmd=[sys.executable,str(Path(__file__).with_name("manage.py")),"--data"]
+            result=subprocess.run(cmd+[str(dev),"demo"],env=env,capture_output=True)
+            self.assertNotEqual(result.returncode,0)
+            self.assertFalse(dev.exists())
+            env["BANK_DEV"]="1"
+            result=subprocess.run(cmd+[str(secure),"demo"],env=env,capture_output=True)
+            self.assertNotEqual(result.returncode,0)
+            self.assertFalse(secure.exists())
+            for _ in range(2):
+                subprocess.run(cmd+[str(dev),"demo"],env=env,capture_output=True,check=True)
+            with tx(dev/"bank.sqlite3") as db:
+                u=db.execute("SELECT id FROM users WHERE alias='demo' AND demo=1").fetchone()
+                self.assertEqual(balance(db,acct(db,u["id"])["id"]),3705)
+                self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0],3)
+                self.assertEqual(db.execute("SELECT count(*) FROM users WHERE demo=0").fetchone()[0],0)
+
+if __name__=="__main__":unittest.main()

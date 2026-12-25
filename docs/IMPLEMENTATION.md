@@ -1,6 +1,6 @@
 # Implementation plan and acceptance tests
 
-The repository is currently documentation-only. A coding agent should implement in small reviewable increments. Suggested order:
+The milestones and matrix below are the original specification and acceptance goals. A working local-first MVP is now implemented and tested. The shipped scope, known differences and run instructions are described in the [README](../README.md) and [deployment guide](../README-LOCAL.md). Current automated coverage is in [test_bank.py](../test_bank.py), [test_dev.py](../test_dev.py), [browser_test.py](../browser_test.py) and [browser_demo_test.py](../browser_demo_test.py); the full historical matrix is not a claim that every case is automated.
 
 ## Milestone 1 — Foundation
 - Initialize full-stack project, CI, schema migrations, local DB and fictional fixtures.

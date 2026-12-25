@@ -1,4 +1,6 @@
-# Technical design
+# Target technical design
+
+> **Original design brief, not the current implementation contract.** The implemented single-household MVP deliberately uses Python, Flask server-rendered forms, Argon2, Gunicorn and SQLite WAL instead of TypeScript/PostgreSQL/Docker. It uses integer IDs, a fixed USD/accounting timezone, a private local data directory, and the actual routes in [bank.py](../bank.py). The [deployment guide](../README-LOCAL.md) describes the implemented configuration. API routes, multi-household architecture, MFA, and encrypted off-device automation below are design targets rather than shipped functionality.
 
 ## 1. Recommended architecture
 

@@ -22,3 +22,22 @@ playwright-report/
 .venv/
 __pycache__/
 *.pyc
+
+# Application state, SQLite sidecars and private deployment material
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+bootstrap-token
+session-secret
+bank.env
+*.crt
+*.p12
+*.pfx
+*.csv
+*.log
