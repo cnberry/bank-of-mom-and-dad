@@ -2,7 +2,7 @@
 
 A tiny, parent-operated family savings ledger. Children can see their money grow, transfer money to siblings, and pay the House; parents record real-world deposits and administer interest and matching contributions. It is not a bank, brokerage, payment processor, or connection to a financial institution.
 
-**Status:** Specification only. No application is implemented, deployed, or connected to real financial accounts yet.
+**Status:** Local-first MVP implemented. No real external bank integrations.
 
 ## Build brief
 
@@ -17,3 +17,6 @@ The source repository is public; deployed account data must be private and authe
 ## First build
 
 Start with a mobile-first web application backed by a persistent server-side relational database. Read the ledger rules before implementing any write operation. Build the complete local demo using the synthetic fixtures and test cases described in the specification before deploying it anywhere. Production deployment, real account creation, credentials and funding are separate setup steps for the owner.
+
+## Local implementation
+See [local run instructions](README-LOCAL.md) for the implemented MVP, testing, migration notes and private deployment steps.

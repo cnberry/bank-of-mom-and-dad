@@ -1,0 +1,435 @@
+import os, sqlite3, secrets, hashlib, json, csv, io, ipaddress, re
+from pathlib import Path
+from contextlib import contextmanager
+from datetime import datetime, timedelta, date, timezone
+from zoneinfo import ZoneInfo
+from decimal import Decimal, localcontext, ROUND_HALF_UP, ROUND_FLOOR
+from functools import wraps
+from flask import Flask, request, session, redirect, url_for, render_template, abort, g, flash, Response
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError, VerificationError
+from html import escape
+
+BUCKETS = ("RECEIVED", "DEPOSIT", "INTEREST", "MATCH")
+LABEL = dict(RECEIVED="Received", DEPOSIT="Deposited", INTEREST="Interest", MATCH="Parent match")
+TZ = ZoneInfo("America/Los_Angeles")
+PH = PasswordHasher()
+MAX = 10_000_000
+SCHEMA = """
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, alias TEXT UNIQUE NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN('ADMIN','CHILD')), hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, transfer_enabled INTEGER NOT NULL DEFAULT 1, must_reset INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, user_id INTEGER UNIQUE REFERENCES users(id), opened TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, actor INTEGER REFERENCES users(id), effective TEXT NOT NULL, processed TEXT NOT NULL, memo TEXT NOT NULL, rate INTEGER, idem TEXT NOT NULL UNIQUE, request_hash TEXT NOT NULL, reversal_of INTEGER UNIQUE REFERENCES events(id));
+CREATE TABLE IF NOT EXISTS legs(event INTEGER NOT NULL REFERENCES events(id), account INTEGER NOT NULL REFERENCES accounts(id), bucket TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents != 0));
+CREATE INDEX IF NOT EXISTS legs_account ON legs(account,event);
+CREATE TABLE IF NOT EXISTS accrual(account INTEGER REFERENCES accounts(id), day TEXT NOT NULL, balance INTEGER NOT NULL, rate INTEGER NOT NULL, delta TEXT NOT NULL, remainder TEXT NOT NULL, PRIMARY KEY(account,day));
+CREATE TABLE IF NOT EXISTS monthly(account INTEGER REFERENCES accounts(id),month TEXT,event INTEGER REFERENCES events(id),PRIMARY KEY(account,month));
+CREATE TABLE IF NOT EXISTS policies(kind TEXT NOT NULL, effective TEXT NOT NULL, rate INTEGER NOT NULL, actor INTEGER REFERENCES users(id), PRIMARY KEY(kind,effective));
+CREATE TABLE IF NOT EXISTS auth_sessions(token_hash TEXT PRIMARY KEY, uid INTEGER REFERENCES users(id), expires TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS attempts(key TEXT NOT NULL, time TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS attempt_key ON attempts(key,time);
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, time TEXT NOT NULL, actor INTEGER REFERENCES users(id), action TEXT NOT NULL, target TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS events_no_edit BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER IF NOT EXISTS legs_no_edit BEFORE UPDATE ON legs BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER IF NOT EXISTS legs_no_delete BEFORE DELETE ON legs BEGIN SELECT RAISE(ABORT,'immutable'); END;
+"""
+
+class BankError(Exception): pass
+def now(): return datetime.now(timezone.utc)
+def day(): return now().astimezone(TZ).date().isoformat()
+def stamp(): return now().isoformat()
+def money(c): return f"{'-' if c<0 else ''}${abs(c)//100:,}.{abs(c)%100:02d}"
+def cents(value):
+    if not re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,2})?",value or ""): raise BankError("Enter a valid dollar amount (up to two decimal places).")
+    n=int(Decimal(value)*100)
+    if not 0<n<=MAX: raise BankError("Amount must be between $0.01 and $100,000.")
+    return n
+def rate_bps(value, cap=10000):
+    if not re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,2})?", value or ""): raise BankError("Enter a percentage with up to two decimal places.")
+    n=int(Decimal(value)*100)
+    if not 0<=n<=cap: raise BankError("Rate out of range.")
+    return n
+def percent(b): return f"{Decimal(b)/100:.2f}%"
+def sha(s): return hashlib.sha256(s.encode()).hexdigest()
+def token(): return secrets.token_urlsafe(32)
+def digest(obj): return sha(json.dumps(obj,sort_keys=True,separators=(",",":")))
+def alias_norm(s):
+    s=(s or "").strip().lower()
+    if not re.fullmatch("[a-z0-9_-]{2,32}",s): raise BankError("Choose an alias of 2–32 letters, numbers, underscores or dashes.")
+    return s
+def valid_pw(p, role):
+    if not (14 if role=="ADMIN" else 8)<=len(p)<=256: raise BankError("Use a passphrase at least 14 characters for parents or 8 for children.")
+def connect(path):
+    db=sqlite3.connect(path,timeout=30,isolation_level=None)
+    db.row_factory=sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    db.execute("PRAGMA busy_timeout=30000")
+    return db
+@contextmanager
+def tx(path):
+    db=connect(path)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        yield db
+        db.commit()
+    except BaseException:
+        db.rollback(); raise
+    finally: db.close()
+def init(path):
+    db=connect(path)
+    db.execute("PRAGMA journal_mode=WAL"); db.executescript(SCHEMA); db.close()
+    with tx(path) as db:
+        for kind in ("HOUSE","EXTERNAL","FUNDING"):
+            if not db.execute("SELECT 1 FROM accounts WHERE kind=?",(kind,)).fetchone(): db.execute("INSERT INTO accounts(name,kind,opened) VALUES(?,?,?)",(kind.title(),kind,day()))
+        db.execute("INSERT OR IGNORE INTO policies VALUES('APY','0000-01-01',500,NULL)")
+        db.execute("INSERT OR IGNORE INTO policies VALUES('MATCH','0000-01-01',10000,NULL)")
+def policy(db,kind,at=None):
+    return db.execute("SELECT rate FROM policies WHERE kind=? AND effective<=? ORDER BY effective DESC LIMIT 1",(kind,at or (day() if kind=="APY" else stamp()))).fetchone()[0]
+def acct(db,uid):
+    row=db.execute("SELECT a.*,u.active,u.transfer_enabled FROM accounts a JOIN users u ON a.user_id=u.id WHERE u.id=?",(uid,)).fetchone()
+    if not row: raise BankError("Account not available.")
+    return row
+def counterpart(db,kind): return db.execute("SELECT id FROM accounts WHERE kind=?",(kind,)).fetchone()[0]
+def balances(db,aid,through=None):
+    args=[aid]; q="SELECT bucket, SUM(cents) n FROM legs l JOIN events e ON e.id=l.event WHERE account=?"
+    if through: q+=" AND e.effective<=?";args.append(through)
+    q+=" GROUP BY bucket"
+    b={k:0 for k in BUCKETS}
+    b.update({r["bucket"]:r["n"] for r in db.execute(q,args)})
+    return b
+def balance(db,aid,through=None): return sum(balances(db,aid,through).values())
+def audit(db,actor,action,target):
+    db.execute("INSERT INTO audit(time,actor,action,target) VALUES(?,?,?,?)",(stamp(),actor,action,str(target)))
+def existing(db,idem,req):
+    r=db.execute("SELECT id,request_hash FROM events WHERE idem=?",(idem,)).fetchone()
+    if r and r["request_hash"]!=req: raise BankError("This request ID was already used for a different operation.")
+    return r["id"] if r else None
+def post(db,kind,actor,legs,idem,req,memo="",rate=None,effective=None,reversal=None):
+    old=existing(db,idem,req)
+    if old: return old
+    combined={}
+    for a,b,n in legs: combined[a,b]=combined.get((a,b),0)+n
+    combined={k:n for k,n in combined.items() if n}
+    if len(combined)<2 or sum(combined.values())!=0: raise BankError("Unbalanced entry.")
+    for (a,b),n in combined.items():
+        k=db.execute("SELECT kind FROM accounts WHERE id=?",(a,)).fetchone()
+        if not k: raise BankError("Missing account.")
+        if k[0]=="CHILD" and (b not in BUCKETS or balances(db,a)[b]+n<0): raise BankError("Insufficient available funds.")
+    cur=db.execute("INSERT INTO events(kind,actor,effective,processed,memo,rate,idem,request_hash,reversal_of) VALUES(?,?,?,?,?,?,?,?,?)",(kind,actor,effective or day(),stamp(),memo[:120],rate,idem,req,reversal))
+    eid=cur.lastrowid
+    db.executemany("INSERT INTO legs VALUES(?,?,?,?)",[(eid,a,b,n) for (a,b),n in combined.items()])
+    audit(db,actor,kind,eid)
+    return eid
+def split(db,aid,n):
+    b=balances(db,aid); out=[]
+    if sum(b.values())<n: raise BankError("Insufficient available funds.")
+    for k in BUCKETS:
+        take=min(n,b[k]); n-=take
+        if take: out.append((aid,k,-take))
+    return out
+def accrue(db,aid,today=None):
+    today=date.fromisoformat(today or day())
+    opened=date.fromisoformat(db.execute("SELECT opened FROM accounts WHERE id=?",(aid,)).fetchone()[0])
+    last=db.execute("SELECT day,remainder FROM accrual WHERE account=? ORDER BY day DESC LIMIT 1",(aid,)).fetchone()
+    d=date.fromisoformat(last["day"])+timedelta(days=1) if last else opened
+    pending=Decimal(last["remainder"]) if last else Decimal(0)
+    with localcontext() as ctx:
+        ctx.prec=40
+        while d<today:
+            ds=d.isoformat(); bal=balance(db,aid,ds); r=policy(db,"APY",ds)
+            daily=(Decimal(1)+Decimal(r)/10000)**(Decimal(1)/365)-1
+            delta=(Decimal(bal)+pending)*daily; pending+=delta
+            nxt=d+timedelta(days=1)
+            if nxt.month!=d.month:
+                n=int(pending.to_integral_value(rounding=ROUND_FLOOR))
+                if n:
+                    key=f"interest:{aid}:{ds[:7]}"
+                    eid=post(db,"INTEREST",None,[(aid,"INTEREST",n),(counterpart(db,"FUNDING"),"CASH",-n)],key,sha(key),effective=ds)
+                    db.execute("INSERT INTO monthly VALUES(?,?,?)",(aid,ds[:7],eid)); pending-=n
+                else: db.execute("INSERT INTO monthly VALUES(?,?,NULL)",(aid,ds[:7]))
+            db.execute("INSERT INTO accrual VALUES(?,?,?,?,?,?)",(aid,ds,bal,r,str(delta),str(pending)))
+            d=nxt
+    return pending
+def accrue_all(db):
+    for a in db.execute("SELECT id FROM accounts WHERE kind='CHILD'").fetchall(): accrue(db,a[0])
+def deposit(db,actor,aid,n,eligible,idem,match_expected=None,memo=""):
+    req=digest(["deposit",aid,n,eligible,memo,match_expected]); old=existing(db,idem,req)
+    if old:return old
+    accrue(db,aid)
+    r=policy(db,"MATCH") if eligible else 0
+    m=int((Decimal(n)*r/10000).quantize(Decimal(1),rounding=ROUND_HALF_UP))
+    if match_expected is not None and m!=match_expected: raise BankError("Match changed. Preview the deposit again.")
+    return post(db,"DEPOSIT" if eligible else "OPENING",actor,[(aid,"DEPOSIT",n),(counterpart(db,"EXTERNAL"),"CASH",-n),(aid,"MATCH",m),(counterpart(db,"FUNDING"),"CASH",-m)],idem,req,memo,r)
+def transfer(db,actor,aid,dest,n,idem,memo="",kind="TRANSFER"):
+    req=digest([kind,aid,dest,n,memo]); old=existing(db,idem,req)
+    if old:return old
+    if dest==aid: raise BankError("Choose another recipient.")
+    source=db.execute("SELECT u.active,u.transfer_enabled FROM accounts a JOIN users u ON a.user_id=u.id WHERE a.id=?",(aid,)).fetchone()
+    r=db.execute("SELECT a.kind,u.active FROM accounts a LEFT JOIN users u ON a.user_id=u.id WHERE a.id=?",(dest,)).fetchone()
+    if not source or not source["active"] or (kind!="WITHDRAWAL" and not source["transfer_enabled"]): raise BankError("Transfers are disabled.")
+    if not r or (r["kind"]=="CHILD" and not r["active"]) or r["kind"] not in (("EXTERNAL",) if kind=="WITHDRAWAL" else ("CHILD","HOUSE")): raise BankError("Recipient unavailable.")
+    accrue(db,aid)
+    if r["kind"]=="CHILD": accrue(db,dest)
+    return post(db,kind,actor,split(db,aid,n)+[(dest,"RECEIVED" if r["kind"]=="CHILD" else "CASH",n)],idem,req,memo)
+def reverse(db,actor,eid,idem,memo):
+    if not memo.strip():raise BankError("A correction reason is required.")
+    req=digest(["reverse",eid,memo]);old=existing(db,idem,req)
+    if old:return old
+    original=db.execute("SELECT kind FROM events WHERE id=?",(eid,)).fetchone()
+    if not original or original[0]=="REVERSAL" or db.execute("SELECT 1 FROM events WHERE reversal_of=?",(eid,)).fetchone():raise BankError("Event cannot be reversed.")
+    accrue_all(db)
+    legs=[(r["account"],r["bucket"],-r["cents"]) for r in db.execute("SELECT * FROM legs WHERE event=?",(eid,))]
+    return post(db,"REVERSAL",actor,legs,idem,req,memo,reversal=eid)
+def add_user(db,actor,alias,name,pw,role="CHILD",reset=True):
+    alias=alias_norm(alias); name=name.strip()
+    if not name or len(name)>40: raise BankError("Enter a display name.")
+    valid_pw(pw,role)
+    if db.execute("SELECT 1 FROM users WHERE alias=?",(alias,)).fetchone(): raise BankError("Alias is already taken.")
+    uid=db.execute("INSERT INTO users(alias,name,role,hash,must_reset) VALUES(?,?,?,?,?)",(alias,name,role,PH.hash(pw),int(reset))).lastrowid
+    if role=="CHILD": db.execute("INSERT INTO accounts(name,kind,user_id,opened) VALUES(?,'CHILD',?,?)",(name,uid,day()))
+    audit(db,actor,"CREATE_USER",uid)
+    return uid
+def summary(db,aid):
+    pending=accrue(db,aid); b=balances(db,aid)
+    totals={}
+    for bucket,kind in [("DEPOSIT","DEPOSIT"),("INTEREST","INTEREST"),("MATCH","DEPOSIT")]:
+        totals[bucket]=db.execute("""SELECT COALESCE(SUM(l.cents),0) FROM legs l JOIN events e ON l.event=e.id LEFT JOIN events orig ON e.reversal_of=orig.id WHERE l.account=? AND l.bucket=? AND (e.kind=? OR (e.kind='REVERSAL' AND orig.kind=?))""",(aid,bucket,kind,kind)).fetchone()[0]
+    return dict(b=b,available=sum(b.values()),pending=int(pending),totals=totals)
+def history(db,aid=None):
+    q="""SELECT e.id,e.kind,e.effective,e.processed,e.memo,e.rate,e.reversal_of,a.name, l.bucket,l.cents FROM events e JOIN legs l ON e.id=l.event JOIN accounts a ON a.id=l.account"""
+    where=" WHERE l.account=?" if aid is not None else ""
+    return db.execute(q+where+" ORDER BY e.id DESC,l.rowid",(aid,) if aid is not None else ()).fetchall()
+
+def create_app(data=None,network=None,testing=False):
+    app=Flask(__name__)
+    data=Path(data or os.environ["BANK_DATA"]); data.mkdir(mode=0o700,parents=True,exist_ok=True)
+    dbpath=data/"bank.sqlite3"; init(dbpath)
+    secret=data/"session-secret"
+    if not secret.exists():
+        try:
+            fd=os.open(secret,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
+            with os.fdopen(fd,"w") as f:f.write(token())
+        except FileExistsError:pass
+    app.secret_key=secret.read_text()
+    app.config.update(TESTING=testing,SESSION_COOKIE_SECURE=True,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Strict",MAX_CONTENT_LENGTH=16384)
+    net=ipaddress.ip_network(network or os.environ.get("BANK_NETWORK","127.0.0.0/8"))
+    app.jinja_env.filters["money"]=money; app.jinja_env.filters["percent"]=percent
+    @app.before_request
+    def auth():
+        if not testing:
+            try:
+                if ipaddress.ip_address(request.remote_addr) not in net:abort(403)
+            except ValueError:abort(403)
+            allowed=os.environ.get("BANK_HOSTS","localhost,127.0.0.1").split(",")
+            if request.host.split(":")[0] not in allowed:abort(403)
+        g.user=None
+        if "csrf" not in session:session["csrf"]=token()
+        if request.method=="POST" and not secrets.compare_digest(str(request.form.get("csrf","")),session["csrf"]):abort(403)
+        sid=session.get("sid")
+        if sid:
+            with tx(dbpath) as db:
+                g.user=db.execute("SELECT u.* FROM auth_sessions s JOIN users u ON u.id=s.uid WHERE s.token_hash=? AND s.expires>? AND u.active=1",(sha(sid),stamp())).fetchone()
+        if g.user and g.user["must_reset"] and request.endpoint not in ("password","logout","static","health"):return redirect(url_for("password"))
+    @app.after_request
+    def headers(resp):
+        resp.headers.update({"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'self'; style-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"})
+        return resp
+    def require(role=None):
+        def decorator(f):
+            @wraps(f)
+            def wrapped(*a,**kw):
+                if not g.user:return redirect(url_for("login"))
+                if role and g.user["role"]!=role:abort(403)
+                return f(*a,**kw)
+            return wrapped
+        return decorator
+    def page(name,**kw):return render_template(name+".html",csrf=session["csrf"],idem=token(),labels=LABEL,**kw)
+    @app.errorhandler(BankError)
+    def bad(e):return page("error",message=str(e)),422
+    @app.get("/health")
+    def health():return {"status":"ok"}
+    @app.route("/setup",methods=["GET","POST"])
+    def setup():
+        with tx(dbpath) as db:
+            if db.execute("SELECT 1 FROM users WHERE role='ADMIN'").fetchone():abort(404)
+            p=data/"bootstrap-token"
+            if request.method=="POST":
+                if not p.exists() or not secrets.compare_digest(request.form.get("code",""),p.read_text().strip()):abort(403)
+                a=add_user(db,None,request.form["alias"],request.form["name"],request.form["password"],"ADMIN",False)
+                db.execute("INSERT OR REPLACE INTO policies VALUES('APY','0000-01-01',?,?)",(rate_bps(request.form["apy"]),a))
+                db.execute("INSERT OR REPLACE INTO policies VALUES('MATCH','0000-01-01',?,?)",(rate_bps(request.form["match"]),a))
+                return redirect(url_for("login"))
+        return page("setup")
+    @app.route("/login",methods=["GET","POST"])
+    def login():
+        if request.method=="POST":
+            alias=request.form.get("alias","").strip().lower(); pw=request.form.get("password","")
+            with tx(dbpath) as db:
+                cutoff=(now()-timedelta(minutes=15)).isoformat()
+                db.execute("DELETE FROM attempts WHERE time<?",(cutoff,))
+                keys=["ip:"+request.remote_addr,"alias:"+alias[:32]]
+                counts=[db.execute("SELECT COUNT(*) FROM attempts WHERE key=?",(k,)).fetchone()[0] for k in keys]
+                if max(counts)>=5:return page("login",error="Try again in 15 minutes."),429
+                u=db.execute("SELECT * FROM users WHERE alias=? AND active=1",(alias,)).fetchone()
+                ok=False
+                try:
+                    if u and len(pw)<=256:ok=PH.verify(u["hash"],pw)
+                except VerificationError:pass
+                if not ok:
+                    db.executemany("INSERT INTO attempts VALUES(?,?)",[(k,stamp()) for k in keys])
+                    return page("login",error="Incorrect alias or password."),401
+                db.execute("DELETE FROM attempts WHERE key=?",(keys[1],))
+                sid=token(); db.execute("INSERT INTO auth_sessions VALUES(?,?,?)",(sha(sid),u["id"],(now()+timedelta(hours=12)).isoformat()))
+                session.clear();session.update(sid=sid,csrf=token())
+            return redirect(url_for("home"))
+        with tx(dbpath) as db: unconfigured=not db.execute("SELECT 1 FROM users WHERE role='ADMIN'").fetchone()
+        return page("login",unconfigured=unconfigured)
+    @app.post("/logout")
+    def logout():
+        if session.get("sid"):
+            with tx(dbpath) as db:db.execute("DELETE FROM auth_sessions WHERE token_hash=?",(sha(session["sid"]),))
+        session.clear(); return redirect(url_for("login"))
+    @app.route("/password",methods=["GET","POST"])
+    @require()
+    def password():
+        if request.method=="POST":
+            p=request.form["password"];valid_pw(p,g.user["role"])
+            with tx(dbpath) as db:
+                try: ok=PH.verify(g.user["hash"],request.form["old"])
+                except VerificationError: ok=False
+                if not ok: raise BankError("Incorrect current password.")
+                db.execute("UPDATE users SET hash=?,must_reset=0 WHERE id=?",(PH.hash(p),g.user["id"]))
+                db.execute("DELETE FROM auth_sessions WHERE uid=?",(g.user["id"],))
+                audit(db,g.user["id"],"PASSWORD_CHANGE",g.user["id"])
+            session.clear();return redirect(url_for("login"))
+        return page("password")
+    @app.get("/")
+    @require()
+    def home():return redirect(url_for("admin" if g.user["role"]=="ADMIN" else "child"))
+    def people(db):return db.execute("SELECT a.id,a.name,u.id uid,u.alias,u.active,u.transfer_enabled FROM accounts a JOIN users u ON a.user_id=u.id ORDER BY a.id").fetchall()
+    def recipients(db,aid=None): return [(a["id"],a["name"]) for a in people(db) if a["active"] and a["id"]!=aid]+[(counterpart(db,"HOUSE"),"The House")]
+    @app.get("/app")
+    @require("CHILD")
+    def child():
+        with tx(dbpath) as db:
+            a=acct(db,g.user["id"])
+            return page("child",a=a,s=summary(db,a["id"]),apy=policy(db,"APY"),match=policy(db,"MATCH"),recipients=recipients(db,a["id"]),rows=history(db,a["id"]))
+    @app.get("/admin")
+    @require("ADMIN")
+    def admin():
+        with tx(dbpath) as db:
+            ps=people(db); children=[(a,summary(db,a["id"])) for a in ps]
+            return page("admin",children=children,total=sum(s["available"] for a,s in children),house=balance(db,counterpart(db,"HOUSE")),apy=policy(db,"APY"),match=policy(db,"MATCH"),scheduled=db.execute("SELECT effective,rate FROM policies WHERE kind='APY' AND effective>? ORDER BY effective",(day(),)).fetchall(),recipients=recipients(db),rows=history(db))
+    def number(key):
+        try:return int(request.form[key])
+        except (KeyError,ValueError):raise BankError("Invalid account or operation.")
+    def child_id(db,aid):
+        if not db.execute("SELECT 1 FROM accounts WHERE id=? AND kind='CHILD'",(aid,)).fetchone():raise BankError("Invalid child account.")
+        return aid
+    @app.post("/preview")
+    @require()
+    def preview():
+        kind=request.form.get("kind"); actor=g.user["id"]; is_admin=g.user["role"]=="ADMIN"
+        if not is_admin and kind!="TRANSFER":abort(403)
+        with tx(dbpath) as db:
+            aid=child_id(db,number("account")) if is_admin else acct(db,actor)["id"]
+            n=cents(request.form.get("amount"));memo=request.form.get("memo","")[:120]; idem=request.form.get("idem","")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{40,64}",idem):raise BankError("Invalid operation ID.")
+            info={"kind":kind,"account":aid,"amount":str(Decimal(n)/100),"memo":memo,"idem":idem}
+            name=db.execute("SELECT name FROM accounts WHERE id=?",(aid,)).fetchone()[0]
+            s=summary(db,aid); before=s["available"]
+            if kind in ("DEPOSIT","OPENING"):
+                m=int((Decimal(n)*policy(db,"MATCH")/10000).quantize(Decimal(1),rounding=ROUND_HALF_UP)) if kind=="DEPOSIT" else 0
+                info["expected"]=m; after=before+n+m
+                detail=f"Deposit to {name}: {money(n)}, parent match {money(m)}."
+            elif kind in ("TRANSFER","WITHDRAWAL"):
+                dest=counterpart(db,"EXTERNAL") if kind=="WITHDRAWAL" else number("dest")
+                if dest==aid or (kind=="TRANSFER" and dest not in [r[0] for r in recipients(db,aid)]):raise BankError("Recipient unavailable.")
+                split(db,aid,n); info["dest"]=dest; after=before-n
+                target=db.execute("SELECT name FROM accounts WHERE id=?",(dest,)).fetchone()[0]
+                detail=f"{name} sends {money(n)} to {target}."
+            elif kind=="ADJUSTMENT":
+                bucket=request.form.get("bucket");sign=number("sign")
+                if bucket not in BUCKETS or sign not in (-1,1) or not memo.strip():raise BankError("A reason and valid bucket are required.")
+                if s["b"][bucket]+n*sign<0:raise BankError("Insufficient bucket balance.")
+                info.update(bucket=bucket,sign=sign);after=before+sign*n
+                detail=f"Non-matchable adjustment to {name} {LABEL[bucket]}: {money(n*sign)}."
+            else:raise BankError("Unknown operation.")
+        # signed, session-specific preview; confirmed data cannot be modified by browser.
+        session["preview"]=info
+        return page("preview",detail=detail,before=before,after=after,preview_id=idem)
+    @app.post("/confirm")
+    @require()
+    def confirm():
+        info=session.get("preview")
+        if not info or request.form.get("preview_id")!=info["idem"]:raise BankError("Preview an operation first.")
+        kind=info["kind"];actor=g.user["id"];idem=f"{actor}:{info['idem']}";aid=info["account"];n=cents(info["amount"]);memo=info["memo"]
+        if g.user["role"]!="ADMIN" and kind!="TRANSFER":abort(403)
+        with tx(dbpath) as db:
+            if g.user["role"]=="CHILD" and acct(db,actor)["id"]!=aid:abort(403)
+            if kind in ("DEPOSIT","OPENING"):eid=deposit(db,actor,aid,n,kind=="DEPOSIT",idem,info["expected"],memo)
+            elif kind in ("TRANSFER","WITHDRAWAL"):eid=transfer(db,actor,aid,info["dest"],n,idem,memo,kind)
+            elif kind=="ADJUSTMENT":
+                accrue(db,aid);amount=n*info["sign"];req=digest(info)
+                eid=post(db,kind,actor,[(aid,info["bucket"],amount),(counterpart(db,"FUNDING"),"CASH",-amount)],idem,req,memo)
+            else:abort(400)
+        flash(f"Transaction recorded. Receipt #{eid}.")
+        return redirect(url_for("home"))
+    @app.post("/admin/users")
+    @require("ADMIN")
+    def users():
+        with tx(dbpath) as db:
+            add_user(db,g.user["id"],request.form["alias"],request.form["name"],request.form["password"])
+        flash("Child account created.");return redirect(url_for("admin"))
+    @app.post("/admin/users/update")
+    @require("ADMIN")
+    def user_update():
+        uid=number("uid"); action=request.form["action"]
+        with tx(dbpath) as db:
+            u=db.execute("SELECT * FROM users WHERE id=? AND role='CHILD'",(uid,)).fetchone()
+            if not u:raise BankError("Invalid child.")
+            if action=="reset":
+                p=request.form["password"];valid_pw(p,"CHILD");db.execute("UPDATE users SET hash=?,must_reset=1 WHERE id=?",(PH.hash(p),uid))
+            elif action=="toggle":db.execute("UPDATE users SET active=1-active WHERE id=?",(uid,))
+            elif action=="transfers":db.execute("UPDATE users SET transfer_enabled=1-transfer_enabled WHERE id=?",(uid,))
+            else:raise BankError("Invalid action.")
+            if action!="transfers":db.execute("DELETE FROM auth_sessions WHERE uid=?",(uid,))
+            audit(db,g.user["id"],action,uid)
+        flash("Account updated.");return redirect(url_for("admin"))
+    @app.post("/admin/policies")
+    @require("ADMIN")
+    def policies():
+        a=rate_bps(request.form["apy"]);m=rate_bps(request.form["match"]);actor=g.user["id"]
+        with tx(dbpath) as db:
+            accrue_all(db)
+            db.execute("INSERT OR REPLACE INTO policies VALUES('APY',?,?,?)",((date.fromisoformat(day())+timedelta(days=1)).isoformat(),a,actor))
+            db.execute("INSERT INTO policies VALUES('MATCH',?,?,?)",(stamp(),m,actor))
+            audit(db,actor,"POLICIES","rates")
+        flash("Match updated; APY takes effect tomorrow.");return redirect(url_for("admin"))
+    @app.post("/admin/reversal")
+    @require("ADMIN")
+    def reversal():
+        with tx(dbpath) as db:
+            e=number("event");memo=request.form["memo"][:120]
+            if request.form.get("confirm")!="yes":raise BankError("Confirm the reversal.")
+            eid=reverse(db,g.user["id"],e,f"{g.user['id']}:{request.form['idem']}",memo)
+        flash(f"Reversal recorded. Receipt #{eid}.");return redirect(url_for("admin"))
+    @app.get("/admin/export")
+    @require("ADMIN")
+    def export():
+        with tx(dbpath) as db:
+            accrue_all(db); rows=history(db)
+            out=io.StringIO();w=csv.writer(out);w.writerow(rows[0].keys() if rows else ["id","kind","effective","processed","memo","rate","reversal_of","name","bucket","cents"])
+            for r in rows:w.writerow(["'"+x if isinstance(x,str) and x.startswith(("=","+","-","@","\t","\r")) else x for x in r])
+        return Response(out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":"attachment; filename=ledger.csv"})
+    @app.get("/admin/reconcile")
+    @require("ADMIN")
+    def reconcile():
+        with tx(dbpath) as db:
+            accrue_all(db)
+            broken=db.execute("SELECT e.id FROM events e LEFT JOIN legs l ON e.id=l.event GROUP BY e.id HAVING COALESCE(SUM(l.cents),1)!=0 OR COUNT(l.event)<2").fetchall()
+            bad=[a["name"] for a in people(db) if min(balances(db,a["id"]).values())<0]
+            return page("reconcile",broken=broken,bad=bad)
+    return app
